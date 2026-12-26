@@ -1035,6 +1035,73 @@ class TestMergeSafety:
         finally:
             os.unlink(path)
 
+    def test_dedup_does_not_choose_between_two_manual_pins(self):
+        path = self._dup_db(with_audit=True)
+        try:
+            with sqlite3.connect(path) as conn:
+                for node_id, text in [
+                    ("old", "Workshop had 17 stools."),
+                    ("new", "Workshop has 25 stools."),
+                    ("other", "Workshop rearranged its stools."),
+                ]:
+                    _insert_node(conn, node_id, text)
+                conn.execute(
+                    "UPDATE thought_nodes SET permanent=2 WHERE id IN ('old','new')"
+                )
+                conn.execute(
+                    "INSERT INTO derivation_edges(parent_id, child_id) VALUES ('other', 'old')"
+                )
+                calls = []
+                pairs = np.array([[0, 1], [0, 2], [1, 2]])
+
+                stats = _run_dedup(
+                    conn, ["old", "new", "other"], pairs, reembed=True,
+                    model_fn=lambda prompt: calls.append(prompt),
+                )
+
+                assert calls == []
+                assert stats["components"] == stats["nodes_merged"] == 0
+                assert conn.execute(
+                    "SELECT id, content, permanent, decayed FROM thought_nodes "
+                    "WHERE id IN ('old','new') ORDER BY id"
+                ).fetchall() == [
+                    ("new", "Workshop has 25 stools.", 2, 0),
+                    ("old", "Workshop had 17 stools.", 2, 0),
+                ]
+                assert conn.execute("SELECT COUNT(*) FROM decay_audit").fetchone() == (0,)
+                assert conn.execute(
+                    "SELECT parent_id, child_id FROM derivation_edges"
+                ).fetchall() == [("other", "old")]
+        finally:
+            os.unlink(path)
+
+    def test_core_ranking_preserves_manual_pin_on_promotion_and_demotion(self, tmp_path):
+        with sqlite3.connect(tmp_path / "graph.db") as conn:
+            _create_schema(conn)
+            _insert_node(conn, "promoted-pin", "Workshop ceiling")
+            _insert_node(conn, "promoted-auto", "Workshop floor")
+            _insert_node(conn, "demoted-pin", "Workshop lighting", node_type="core_memory")
+            _insert_node(conn, "demoted-auto", "Workshop paint", node_type="core_memory",
+                         permanent=True)
+            conn.execute("UPDATE thought_nodes SET permanent=2 WHERE id LIKE '%-pin'")
+            metrics = {
+                "promoted-pin": {"fitness": 3},
+                "promoted-auto": {"fitness": 2},
+                "demoted-auto": {"fitness": 1},
+                "demoted-pin": {"fitness": 0},
+            }
+
+            _promote_core_memories(conn, metrics)
+
+            assert conn.execute(
+                "SELECT id, node_type, permanent FROM thought_nodes ORDER BY id"
+            ).fetchall() == [
+                ("demoted-auto", "derived", 0),
+                ("demoted-pin", "derived", 2),
+                ("promoted-auto", "core_memory", 1),
+                ("promoted-pin", "core_memory", 2),
+            ]
+
     def test_two_permanent_dupes_absorbed_without_integrity_violation(self):
         # Option B: one permanent survives as keeper, the other is absorbed
         # (permanent flag cleared, then decayed). No permanent-but-decayed row,

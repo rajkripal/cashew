@@ -660,10 +660,9 @@ def _merge_cluster(
     A manually pinned keeper is never rewritten. ``reembed`` drops the
     keeper's stale embedding so the orphan phase encodes the new text.
 
-    A permanent loser (only possible when the keeper is itself permanent, i.e.
-    two permanent duplicates) is absorbed: its permanent flag is cleared before
-    it is decayed, so the memory survives in the permanent keeper and no
-    permanent node is ever left decayed. The graph keeps no duplicate branches.
+    An automatically permanent loser is absorbed into a permanent keeper and
+    loses its flag before decay. A cluster with multiple manually pinned nodes
+    is left unchanged rather than choosing which explicit pin to keep.
     """
     if len(cluster_ids) < 2:
         return None
@@ -682,6 +681,8 @@ def _merge_cluster(
         cluster_ids,
     ).fetchall()
     if len(rows) < 2:
+        return None
+    if sum(row[5] == PINNED for row in rows) > 1:
         return None
 
     keeper_id, keeper_perm = rows[0][0], rows[0][5]
@@ -1177,7 +1178,7 @@ def _evaluate_permanence(conn: sqlite3.Connection, access_threshold: int = 10) -
 
 
 def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -> dict:
-    """Top √N nodes by fitness become core_memory + permanent."""
+    """Rank core memories by fitness without changing explicit pins."""
     if not metrics:
         return {"promoted": 0, "demoted": 0}
 
@@ -1200,9 +1201,10 @@ def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -
             # (metrics are computed pre-GC, and Phase 5 may have just decayed it),
             # and permanent=1 on a decayed node breaks the permanence invariant
             # (validate_permanence_integrity: permanent_but_decayed must be 0).
-            f"UPDATE thought_nodes SET node_type='core_memory', permanent=1 "
+            "UPDATE thought_nodes SET node_type='core_memory', "
+            "permanent=CASE WHEN permanent=? THEN permanent ELSE 1 END "
             f"WHERE id IN ({pp}) AND (decayed IS NULL OR decayed = 0)",
-            list(promoted),
+            [PINNED, *promoted],
         )
 
     conn.execute(
@@ -1214,13 +1216,11 @@ def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -
     if demoted:
         dp = ",".join("?" * len(demoted))
         conn.execute(
-            # Promotion granted permanent=1, so demotion takes it back.
-            # Leaving it set made demotion a one-way door: ex-core nodes
-            # stayed immune to decay forever. A node that still meets the
-            # access threshold regains permanence in _evaluate_permanence.
-            f"UPDATE thought_nodes SET node_type='derived', permanent=0 "
+            # Demotion revokes automatic permanence, not an explicit pin.
+            "UPDATE thought_nodes SET node_type='derived', "
+            "permanent=CASE WHEN permanent=? THEN permanent ELSE 0 END "
             f"WHERE id IN ({dp}) AND node_type != 'seed'",
-            list(demoted),
+            [PINNED, *demoted],
         )
 
     conn.commit()
