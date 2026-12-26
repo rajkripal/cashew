@@ -843,6 +843,16 @@ def _run_dedup(
         adj[n1].add(n2)
         adj[n2].add(n1)
 
+    # Do not let a higher-ranked neighbor absorb a valid completion record.
+    # Removing only the record keeps ordinary duplicate candidates eligible.
+    for nid, content in conn.execute(
+        "SELECT id, content FROM thought_nodes "
+        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%'"
+    ):
+        if nid in adj and _closing_ids(content):
+            for neighbor in adj.pop(nid):
+                adj[neighbor].discard(nid)
+
     # Bron-Kerbosch maximal clique enumeration
     # Connected-components clustering is deliberately avoided here —
     # cosine similarity is not transitive: sim(A,B) > θ and sim(B,C) > θ
@@ -899,50 +909,52 @@ def _run_dedup(
 # ── Phase 3b: close completed TODOs ──────────────────────────────────────
 
 _COMPLETED_PREFIX = "Completed:"
-_NODE_ID_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])")
-# The leading clause ends at the first sentence end or dash separator.
-_CLAUSE_END_RE = re.compile(r"\.\s|\.$| \u2014 | - ")
-_NOT_DONE_RE = re.compile(
-    r"attempted|partial|not closed|still open|still pending|blocked|not done",
-    re.IGNORECASE,
+_NODE_ID = r"[0-9a-f]{12}"
+_NODE_ID_RE = re.compile(_NODE_ID)
+_ID_LIST = rf"{_NODE_ID}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+){_NODE_ID})*"
+_COMPLETION_RECORD_RE = re.compile(
+    r"(?:(?i:also)[ \t]+|(?:(?i:i|we)[ \t]+)?"
+    r"(?i:closed|completed|deployed|done|finished|fixed|implemented|merged|"
+    r"released|renewed|resolved|shipped|updated)[ \t]+(?:(?i:commitments?)[ \t]+)?)?"
+    rf"(?P<targets>\({_ID_LIST}\)|{_ID_LIST})"
+    rf"(?:(?:\.[ \t]+(?i:still tracked:)|[ \t]+[-\u2014][ \t]+(?i:see))[ \t]+"
+    rf"(?P<references>{_ID_LIST}))?\.?",
 )
 
 
 def _closing_ids(content: str) -> List[str]:
-    """IDs a Completed: note closes: those in its leading clause only.
-
-    Later IDs are context ("tracked separately under X"). A leading clause
-    that hedges (attempted, partial, blocked, ...) closes nothing.
-    """
-    body = content.lstrip()[len(_COMPLETED_PREFIX):]
-    m = _CLAUSE_END_RE.search(body)
-    clause = body[: m.start()] if m else body
-    if _NOT_DONE_RE.search(clause):
+    """Parse a complete explicit record, not an affirmative-looking substring."""
+    if not content.startswith(_COMPLETED_PREFIX):
         return []
-    return list(dict.fromkeys(_NODE_ID_RE.findall(clause)))
+    record = _COMPLETION_RECORD_RE.fullmatch(content[len(_COMPLETED_PREFIX):].strip())
+    if record is None:
+        return []
+    closing_ids = list(dict.fromkeys(_NODE_ID_RE.findall(record["targets"])))
+    if set(_NODE_ID_RE.findall(record["references"] or "")).intersection(closing_ids):
+        return []
+    return closing_ids
 
 
 def _close_completed_todos(
     conn: sqlite3.Connection, *, dry_run: bool = False
 ) -> List[Tuple[str, str]]:
-    """Decay commitment nodes cited by ID in a live ``Completed:`` node's
-    leading clause (see :func:`_closing_ids`).
+    """Decay commitment nodes cited by ID in a live explicit ``Completed:`` record.
 
-    A cited node is decayed only if it exists, is live, is not permanent,
-    has node_type 'commitment', and is not itself a ``Completed:`` node.
+    A cited node must be a live, explicitly unpinned commitment, not a
+    ``Completed:`` note. Closure revokes automatic permanence.
     Returns the (completion_id, decayed_id) pairs. Idempotent: a decayed
     node is never selected again. ``dry_run`` reports without writing.
     """
     completions = conn.execute(
         "SELECT id, content FROM thought_nodes "
-        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%'"
+        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%' "
+        # Core promotion can change the dream's type, but not its source.
+        "AND node_type != 'dream' AND COALESCE(source_file, '') != 'sleep_protocol'"
     ).fetchall()
 
     pairs: List[Tuple[str, str]] = []
     seen: Set[str] = set()
     for cid, content in completions:
-        if not content.lstrip().startswith(_COMPLETED_PREFIX):
-            continue
         for tid in _closing_ids(content):
             if tid == cid or tid in seen:
                 continue
@@ -954,19 +966,24 @@ def _close_completed_todos(
             if row is None:
                 continue
             t_content, t_type, t_decayed, t_permanent = row
-            if t_decayed or (t_permanent or 0) >= 1 or t_type != "commitment":
+            if t_decayed or t_permanent not in (None, 0, 1) or t_type != "commitment":
                 continue
             if (t_content or "").lstrip().startswith(_COMPLETED_PREFIX):
                 continue
+            if not dry_run:
+                changed = conn.execute(
+                    "UPDATE thought_nodes SET decayed=1, permanent=0 "
+                    "WHERE id=? AND content=? AND node_type='commitment' "
+                    "AND COALESCE(decayed, 0)=0 AND COALESCE(permanent, 0) IN (0, 1)",
+                    (tid, t_content),
+                )
+                if changed.rowcount != 1:
+                    continue
+                log_decay_event(conn, tid, "completed_todo", related_nodes={"completion_id": cid})
             seen.add(tid)
             pairs.append((cid, tid))
-
-    for cid, tid in pairs:
-        logger.info("sleep: completed TODO %s -> decayed %s", cid, tid)
-        if dry_run:
-            continue
-        log_decay_event(conn, tid, "completed_todo", related_nodes={"completion_id": cid})
-        conn.execute("UPDATE thought_nodes SET decayed = 1 WHERE id = ?", (tid,))
+            logger.info("sleep: completed TODO %s -> %s %s",
+                        cid, "would decay" if dry_run else "decayed", tid)
 
     if pairs and not dry_run:
         conn.commit()
@@ -1181,13 +1198,17 @@ def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -
     if not metrics:
         return {"promoted": 0, "demoted": 0}
 
-    curr = {
-        r[0] for r in conn.execute(
-            "SELECT id FROM thought_nodes WHERE node_type='core_memory'"
-        ).fetchall()
-    }
+    typed_ids = conn.execute(
+        "SELECT id, node_type FROM thought_nodes WHERE node_type IN ('core_memory', 'commitment')"
+    ).fetchall()
+    curr = {nid for nid, node_type in typed_ids if node_type == "core_memory"}
+    commitments = {nid for nid, node_type in typed_ids if node_type == "commitment"}
 
-    ranked = sorted(metrics.items(), key=lambda x: x[1]["fitness"], reverse=True)
+    # Relabeling an open commitment would remove its completion identity.
+    ranked = sorted(
+        (item for item in metrics.items() if item[0] not in commitments),
+        key=lambda x: x[1]["fitness"], reverse=True,
+    )
     target = int(math.sqrt(len(metrics)))
     should_be = {nid for nid, _ in ranked[:target]}
     promoted = should_be - curr
