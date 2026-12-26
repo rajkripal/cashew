@@ -173,6 +173,37 @@ def test_hedged_leading_clause_closes_nothing(db, hedge):
     assert close_completed_todos(db) == []
 
 
+@pytest.mark.parametrize("claim", [
+    "may have fixed {id}, needs verification",
+    "Might have fixed {id}",
+    "possibly resolved {id}",
+    "fixed {id}, verification pending",
+    "fixed {id}?",
+    "did not fix {id}",
+    "{id} isn't resolved",
+    "unable to complete {id}",
+])
+def test_unconfirmed_completion_leaves_commitment_open(db, claim):
+    _add(db, TODO_A, "TODO: fix the widget")
+    _add(db, DONE_1, f"Completed: {claim.format(id=TODO_A)}", "fact")
+    preview = close_completed_todos(db, dry_run=True)
+    assert close_completed_todos(db) == []
+    assert preview == []
+    assert _decayed(db) == set()
+    assert _audit(db) == []
+
+    _add(db, DONE_2, f"Completed: verified the widget fix ({TODO_A})", "fact")
+    assert close_completed_todos(db) == [(DONE_2, TODO_A)]
+    assert _decayed(db) == {TODO_A}
+    assert _audit(db) == [(TODO_A, "completed_todo")]
+
+
+def test_affirmative_completion_with_may_as_month(db):
+    _add(db, TODO_A, "TODO: update the calendar")
+    _add(db, DONE_1, f"Completed: updated the May calendar ({TODO_A})", "fact")
+    assert close_completed_todos(db) == [(DONE_1, TODO_A)]
+
+
 def test_id_list_in_leading_parenthetical_closed(db):
     _add(db, TODO_A, "TODO: a")
     _add(db, TODO_B, "TODO: b")

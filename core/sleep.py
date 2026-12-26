@@ -903,7 +903,14 @@ _NODE_ID_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])")
 # The leading clause ends at the first sentence end or dash separator.
 _CLAUSE_END_RE = re.compile(r"\.\s|\.$| \u2014 | - ")
 _NOT_DONE_RE = re.compile(
-    r"attempted|partial|not closed|still open|still pending|blocked|not done",
+    r"\b(?:attempted|partial(?:ly)?|still (?:open|pending)|blocked"
+    r"|(?:may|might|could) (?:have|be)|maybe|possibly|probably|tentative(?:ly)?"
+    r"|unconfirmed|unverified"
+    r"|needs? (?:verification|confirmation)|(?:verification|confirmation) pending"
+    r"|(?:not(?: yet)?|\w+n['’]t|unable to)\s+"
+    r"(?:clos(?:e|ed)|do(?:ne)?|complet(?:e|ed)|fix(?:ed)?|resolv(?:e|ed)|"
+    r"verif(?:y|ied)|confirm(?:ed)?))\b"
+    r"|\?(?:\s|$)",
     re.IGNORECASE,
 )
 
@@ -912,7 +919,7 @@ def _closing_ids(content: str) -> List[str]:
     """IDs a Completed: note closes: those in its leading clause only.
 
     Later IDs are context ("tracked separately under X"). A leading clause
-    that hedges (attempted, partial, blocked, ...) closes nothing.
+    that hedges, negates, or questions completion closes nothing.
     """
     body = content.lstrip()[len(_COMPLETED_PREFIX):]
     m = _CLAUSE_END_RE.search(body)
