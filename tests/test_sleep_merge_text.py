@@ -146,9 +146,14 @@ def test_llm_merges_are_capped_per_cycle(tmp_path):
     pairs = np.array([[2 * i, 2 * i + 1] for i in range(n)])
     calls = []
 
+    def merge_fact(prompt):
+        calls.append(prompt)
+        [first_note, _] = [line for line in prompt.splitlines() if line.startswith("Duplicate fact")]
+        return json.dumps({"note": first_note})
+
     stats = _run_dedup(
         conn, ids, pairs, reembed=True,
-        model_fn=lambda p: calls.append(p) or json.dumps({"note": "Merged duplicate fact text"}),
+        model_fn=merge_fact,
     )
 
     assert len(calls) == MAX_LLM_MERGES_PER_CYCLE
@@ -229,6 +234,27 @@ def test_sleep_cycle_merges_and_invalidates_both_indexes(tmp_path, failure):
         assert ordinary == ((fresh.tobytes(),) if failure is None else None)
     conn.close()
 
+    if failure is RuntimeError:
+        class RestartedWorker:
+            def encode(self, texts):
+                assert MERGED in texts
+                return np.array([fresh for _ in texts])
+
+        restarted = run_sleep_cycle(
+            db_path=str(path), embedding_model="all-MiniLM-L6-v2",
+            expected_dimension=384, embedding_client=RestartedWorker(), auto_embed=False,
+        )
+        assert restarted["status"] == "completed"
+        assert restarted["dedup_llm_merges"] == 0
+        conn = sqlite3.connect(str(path))
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        assert _node(conn, "new")[0] == MERGED
+        assert conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone() == (fresh.tobytes(),)
+        assert conn.execute("SELECT embedding FROM vec_embeddings WHERE node_id='new'").fetchone() == (fresh.tobytes(),)
+        conn.close()
+
 
 def test_cluster_with_a_dream_is_not_llm_merged(tmp_path):
     _, conn = _db(tmp_path)
@@ -248,6 +274,9 @@ def test_cluster_with_a_dream_is_not_llm_merged(tmp_path):
 @pytest.mark.parametrize("refusal", [
     "I cannot confidently reconcile these notes.",
     '{"note": "I cannot confidently reconcile these notes."}',
+    '{"note": "The two notes cannot be reliably merged into a single fact."}',
+    '{"note": "User collects postcards as a hobby."}',
+    json.dumps({"note": f"Completed: {MERGED}"}),
     '{"note": null}',
 ])
 def test_refusal_keeps_existing_fact(tmp_path, refusal):
@@ -261,6 +290,124 @@ def test_refusal_keeps_existing_fact(tmp_path, refusal):
     assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
     assert _node(conn, "old") == (OLD[1], OLD[2], OLD[2], 1)
     assert stats == {"llm_merge_calls": 1}
+
+
+@pytest.mark.parametrize(("orphan_limit", "background_dream"), [
+    (0, False),
+    (1, False),
+    (None, True),
+])
+def test_dedup_keeps_indexed_fact_without_guaranteed_refresh(
+    tmp_path, orphan_limit, background_dream,
+):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    path, conn = _db(tmp_path)
+    vec = np.full(384, 384 ** -0.5, dtype=np.float32).tobytes()
+
+    def load_vec(connection):
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+        connection.enable_load_extension(False)
+
+    load_vec(conn)
+    conn.execute(
+        "CREATE VIRTUAL TABLE vec_embeddings USING vec0("
+        "node_id TEXT PRIMARY KEY, embedding float[384] distance_metric=cosine)"
+    )
+    for nid in ("old", "new"):
+        conn.execute(
+            "INSERT INTO embeddings VALUES (?, ?, 'all-MiniLM-L6-v2', '2023-01-01')",
+            (nid, vec),
+        )
+        conn.execute("INSERT INTO vec_embeddings VALUES (?, ?)", (nid, vec))
+    conn.commit()
+    conn.close()
+    calls = []
+    batches = []
+
+    class Worker:
+        def encode(self, texts):
+            batches.append(texts)
+            return np.ones((len(texts), 384), dtype=np.float32)
+
+    result = run_sleep_cycle(
+        db_path=str(path), model_fn=lambda p: calls.append(p) or json.dumps({"note": MERGED}),
+        embedding_model="all-MiniLM-L6-v2", expected_dimension=384,
+        embedding_client=Worker(), auto_embed=False,
+        orphan_limit=orphan_limit, background_dream=background_dream,
+    )
+
+    conn = sqlite3.connect(str(path))
+    load_vec(conn)
+    assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0), result
+    assert _node(conn, "old")[3] == 1
+    assert conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone() == (vec,)
+    assert conn.execute("SELECT embedding FROM vec_embeddings WHERE node_id='new'").fetchone() == (vec,)
+    conn.close()
+    assert result["status"] == "completed"
+    assert result["dedup_llm_merges"] == 0
+    assert not calls
+    if orphan_limit == 0:
+        assert not batches
+
+
+def test_second_dedup_failure_reports_first_commit(tmp_path):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    path, conn = _db(tmp_path)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    conn.execute(
+        "CREATE VIRTUAL TABLE vec_embeddings USING vec0("
+        "node_id TEXT PRIMARY KEY, embedding float[384] distance_metric=cosine)"
+    )
+    conn.execute("UPDATE thought_nodes SET content=? WHERE id='a'", ("User has 7 stamps.",))
+    conn.execute("UPDATE thought_nodes SET content=? WHERE id='b'", ("User has 9 stamps.",))
+    for axis, pair in enumerate((("old", "new"), ("a", "b"))):
+        vec = np.eye(2, 384, dtype=np.float32)[axis].tobytes()
+        for nid in pair:
+            conn.execute(
+                "INSERT INTO embeddings VALUES (?, ?, 'all-MiniLM-L6-v2', '2023-01-01')",
+                (nid, vec),
+            )
+            conn.execute("INSERT INTO vec_embeddings VALUES (?, ?)", (nid, vec))
+    conn.executescript("""
+        CREATE TRIGGER abort_second_rewrite BEFORE UPDATE OF content ON thought_nodes
+        WHEN EXISTS (SELECT 1 FROM thought_nodes WHERE content LIKE '%; previously:%')
+        BEGIN SELECT RAISE(ABORT, 'synthetic second rewrite failure'); END
+    """)
+    conn.close()
+
+    def model(prompt):
+        earlier, latest = [line for line in prompt.splitlines() if line.startswith("User has ")]
+        return json.dumps({"note": f"{latest}; previously: {earlier}"})
+
+    class Worker:
+        def encode(self, texts):
+            raise AssertionError("later orphan repair should not run after the SQLite failure")
+
+    result = run_sleep_cycle(
+        db_path=str(path), model_fn=model, embedding_model="all-MiniLM-L6-v2",
+        expected_dimension=384, embedding_client=Worker(), auto_embed=False,
+    )
+    assert result["status"] == "partial"
+    assert result["error"] == "sleep_cycle_failed"
+    assert result["dedup_llm_merges"] == 1
+    assert result["dedup_components"] == 1
+    assert result["dedup_nodes_merged"] == 1
+    conn = sqlite3.connect(str(path))
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    [(rewritten,)] = conn.execute(
+        "SELECT id FROM thought_nodes WHERE content LIKE '%; previously:%'"
+    ).fetchall()
+    for nid in ("old", "new", "a", "b"):
+        ordinary = conn.execute("SELECT vector FROM embeddings WHERE node_id=?", (nid,)).fetchone()
+        fast = conn.execute("SELECT embedding FROM vec_embeddings WHERE node_id=?", (nid,)).fetchone()
+        assert ordinary == fast
+        assert (ordinary is None) == (nid == rewritten)
+    conn.close()
 
 
 def test_cycle_without_worker_keeps_fact_and_embedding(tmp_path, monkeypatch):

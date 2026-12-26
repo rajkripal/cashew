@@ -783,11 +783,12 @@ def _drop_embedding(conn: sqlite3.Connection, node_id: str) -> bool:
 
 
 _MERGE_REFUSAL = re.compile(
-    r"^(?:(?:I['’]m\s+)?sorry[,.]?\s+)?"
-    r"I\s+(?:cannot|can['’]t|am\s+unable\s+to|do\s+not\s+have\s+enough)\b"
-    r".{0,100}\b(?:merge|combine|reconcile|consolidate|summarize)\b",
+    r"\b(?:cannot|can['’]t|unable\s+to|do\s+not\s+have\s+enough)\b"
+    r".{0,100}\b(?:merg(?:e|ed)|combin(?:e|ed)|reconcil(?:e|ed)|"
+    r"consolidat(?:e|ed)|summariz(?:e|ed))\b",
     re.IGNORECASE,
 )
+_FACT_TOKEN = re.compile(r"\d+(?:[.,]\d+)*|[^\W\d_]+")
 
 
 def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
@@ -836,12 +837,17 @@ def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
     text = " ".join(answer["note"].split()).strip()
     longest = max(len(r[1] or "") for r in rows)
     total = sum(len(r[1] or "") for r in rows)
+    # A rewrite is optional. When a paraphrase drops source terms or numbers
+    # we cannot tell whether it kept the original facts, so keep the source.
+    source_tokens = {token for row in rows for token in _FACT_TOKEN.findall((row[1] or "").casefold())}
     if (
         not text
         or len(text) < min(20, longest)
         or len(text) > total + 200
         or text[0] in "#*-"
         or _MERGE_REFUSAL.search(text)
+        or text.casefold().startswith(_COMPLETED_PREFIX.casefold())
+        or not source_tokens.issubset(_FACT_TOKEN.findall(text.casefold()))
     ):
         logger.warning("sleep: merge LLM answer rejected (%d chars)", len(text))
         return None
@@ -850,7 +856,7 @@ def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
 
 def _run_dedup(
     conn: sqlite3.Connection, ids: List[str], dedup_pairs: np.ndarray,
-    model_fn=None, reembed: bool = False,
+    model_fn=None, reembed: bool = False, progress: Optional[dict] = None,
 ) -> dict:
     """Build dedup graph, extract connected components, merge each.
 
@@ -901,6 +907,15 @@ def _run_dedup(
 
     logger.info("sleep: %d dedup components to merge", len(components))
 
+    def commit_dedup():
+        conn.commit()
+        if progress is not None:
+            progress.update(
+                dedup_components=stats["components"],
+                dedup_nodes_merged=stats["nodes_merged"],
+                dedup_llm_merges=stats["llm_merges"],
+            )
+
     for comp in components:
         fn = model_fn if reembed and stats["llm_merge_calls"] < MAX_LLM_MERGES_PER_CYCLE else None
         result = _merge_cluster(conn, comp, model_fn=fn, reembed=reembed, stats=stats)
@@ -909,10 +924,10 @@ def _run_dedup(
             stats["nodes_merged"] += len(comp) - 1
         # Commit per cluster so no write lock is held across a model call.
         if fn is not None:
-            conn.commit()
+            commit_dedup()
 
     if stats["components"] > 0:
-        conn.commit()
+        commit_dedup()
 
     logger.info(
         "sleep: dedup %d components merged (%d with merged text), %d nodes decayed",
@@ -2119,15 +2134,16 @@ def run_sleep_cycle(
         # Phase 3: dedup
         dedup_stats = {"components": 0, "nodes_merged": 0, "llm_merges": 0}
         if len(dedup_pairs) > 0:
+            # A capped scan may spend its budget on unrelated orphans. A
+            # background scan may not run at all. Neither guarantees refresh
+            # of a keeper whose existing embeddings we would invalidate.
+            reembed = (
+                embedding_client is not None and orphan_limit is None and not background_dream
+            )
             dedup_stats = _run_dedup(
                 conn, valid_ids, dedup_pairs,
-                model_fn=model_fn, reembed=embedding_client is not None,
+                model_fn=model_fn, reembed=reembed, progress=progress,
             )
-        progress.update({
-            "dedup_components": dedup_stats.get("components", 0),
-            "dedup_nodes_merged": dedup_stats.get("nodes_merged", 0),
-            "dedup_llm_merges": dedup_stats.get("llm_merges", 0),
-        })
 
         # Phase 3b: close TODOs cited by a Completed: node
         todos_closed = len(_close_completed_todos(conn))
