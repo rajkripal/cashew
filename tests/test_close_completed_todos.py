@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from core.db import ensure_schema
 from core.decay_audit import ensure_decay_audit_schema
-from core.sleep import _close_completed_todos, close_completed_todos
+from core.sleep import _close_completed_todos, _merge_cluster, close_completed_todos
 
 TODO_A = "aaaaaaaaaaa1"
 TODO_B = "bbbbbbbbbbb2"
@@ -182,6 +182,14 @@ def test_hedged_leading_clause_closes_nothing(db, hedge):
     "did not fix {id}",
     "{id} isn't resolved",
     "unable to complete {id}",
+    "Failed to complete {id}.",
+    "I doubt we resolved {id}.",
+    "Discussed whether to close {id}.",
+    "fixed a separate widget, but could not reproduce {id}",
+    "renewed membership; see {id} for separate work.",
+    "{id} was never resolved",
+    "fixed {id} (really?)",
+    "fixed {id} - needs verification",
 ])
 def test_unconfirmed_completion_leaves_commitment_open(db, claim):
     _add(db, TODO_A, "TODO: fix the widget")
@@ -198,10 +206,47 @@ def test_unconfirmed_completion_leaves_commitment_open(db, claim):
     assert _audit(db) == [(TODO_A, "completed_todo")]
 
 
-def test_affirmative_completion_with_may_as_month(db):
-    _add(db, TODO_A, "TODO: update the calendar")
-    _add(db, DONE_1, f"Completed: updated the May calendar ({TODO_A})", "fact")
+@pytest.mark.parametrize("claim", [
+    "{id}",
+    "fixed {id}",
+    "We fixed {id}",
+    "confirmed the repair ({id})",
+    "updated the May calendar ({id})",
+])
+def test_affirmative_completion_closes_commitment(db, claim):
+    _add(db, TODO_A, "TODO: a")
+    _add(db, DONE_1, f"Completed: {claim.format(id=TODO_A)}", "fact")
     assert close_completed_todos(db) == [(DONE_1, TODO_A)]
+    assert _decayed(db) == {TODO_A}
+    assert _audit(db) == [(TODO_A, "completed_todo")]
+
+
+def test_mixed_outcome_is_not_a_completion_citation(db):
+    _add(db, TODO_A, "TODO: fix the first widget")
+    _add(db, TODO_B, "TODO: fix the second widget")
+    _add(db, DONE_1, f"Completed: fixed {TODO_A}, failed to complete {TODO_B}", "fact")
+    assert close_completed_todos(db) == []
+    assert _decayed(db) == set()
+
+
+def test_dashed_qualifier_for_another_id_does_not_veto_closure(db):
+    _add(db, TODO_A, "TODO: a")
+    _add(db, TODO_B, "TODO: b")
+    _add(db, DONE_1, f"Completed: fixed {TODO_A} - {TODO_B} still pending", "fact")
+    assert close_completed_todos(db) == [(DONE_1, TODO_A)]
+    assert _decayed(db) == {TODO_A}
+
+
+def test_dedup_does_not_erase_lower_ranked_confirmed_completion(db):
+    _add(db, TODO_A, "TODO: fix the widget")
+    _add(db, DONE_1, f"Completed: may have fixed {TODO_A}", "fact")
+    _add(db, DONE_2, f"Completed: fixed {TODO_A}", "fact")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE thought_nodes SET access_count=20 WHERE id=?", (DONE_1,))
+        _merge_cluster(conn, [DONE_1, DONE_2])
+
+    assert close_completed_todos(db) == [(DONE_2, TODO_A)]
+    assert _decayed(db) == {TODO_A}
 
 
 def test_id_list_in_leading_parenthetical_closed(db):

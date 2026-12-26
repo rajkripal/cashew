@@ -683,6 +683,9 @@ def _merge_cluster(
     ).fetchall()
     if len(rows) < 2:
         return None
+    # A ranked keeper must not erase a different node's explicit closure evidence.
+    if any((r[1] or "").startswith(_COMPLETED_PREFIX) and _closing_ids(r[1]) for r in rows):
+        return None
 
     keeper_id, keeper_perm = rows[0][0], rows[0][5]
     # permanent >= 1 covers both auto-promoted (1) and manually-pinned (2).
@@ -899,7 +902,19 @@ def _run_dedup(
 # ── Phase 3b: close completed TODOs ──────────────────────────────────────
 
 _COMPLETED_PREFIX = "Completed:"
-_NODE_ID_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])")
+_NODE_ID = r"[0-9a-f]{12}"
+_NODE_ID_RE = re.compile(rf"(?<![0-9a-f]){_NODE_ID}(?![0-9a-f])")
+_ID_LIST = rf"{_NODE_ID}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_NODE_ID})*"
+# Match a citation, not an ID embedded in an arbitrary narrative. An action
+# phrase may describe the completed work, but must not introduce another clause.
+_COMPLETION_CITATION_RE = re.compile(
+    r"(?:(?i:also)\s+|"
+    r"(?:(?i:i|we)\s+)?"
+    r"(?i:closed|completed|confirmed|deployed|done|finished|fixed|implemented|"
+    r"merged|released|renewed|resolved|shipped|updated|verified)"
+    rf"(?:\s+(?!(?:{_NODE_ID}|(?i:and|but|if|unless|when|whether))\b)[\w/-]+)*\s+)?"
+    rf"(?:\((?P<parenthetical>{_ID_LIST})\)|(?P<plain>{_ID_LIST})(?:\s+\([^()]+\))?)"
+)
 # The leading clause ends at the first sentence end or dash separator.
 _CLAUSE_END_RE = re.compile(r"\.\s|\.$| \u2014 | - ")
 _NOT_DONE_RE = re.compile(
@@ -910,7 +925,7 @@ _NOT_DONE_RE = re.compile(
     r"|(?:not(?: yet)?|\w+n['’]t|unable to)\s+"
     r"(?:clos(?:e|ed)|do(?:ne)?|complet(?:e|ed)|fix(?:ed)?|resolv(?:e|ed)|"
     r"verif(?:y|ied)|confirm(?:ed)?))\b"
-    r"|\?(?:\s|$)",
+    r"|\?",
     re.IGNORECASE,
 )
 
@@ -918,15 +933,29 @@ _NOT_DONE_RE = re.compile(
 def _closing_ids(content: str) -> List[str]:
     """IDs a Completed: note closes: those in its leading clause only.
 
-    Later IDs are context ("tracked separately under X"). A leading clause
-    that hedges, negates, or questions completion closes nothing.
+    Require a bare ID list or a direct affirmative action with an ID list.
+    Later clauses are context, and a hedge in the leading clause vetoes closure.
     """
     body = content.lstrip()[len(_COMPLETED_PREFIX):]
     m = _CLAUSE_END_RE.search(body)
     clause = body[: m.start()] if m else body
     if _NOT_DONE_RE.search(clause):
         return []
-    return list(dict.fromkeys(_NODE_ID_RE.findall(clause)))
+    citation = _COMPLETION_CITATION_RE.fullmatch(clause.strip())
+    if citation is None:
+        return []
+    ids = citation.group("parenthetical") or citation.group("plain")
+    closing_ids = list(dict.fromkeys(_NODE_ID_RE.findall(ids)))
+    # An inline dash can qualify the cited outcome, rather than introduce
+    # another commitment. A qualifier naming only other IDs is context.
+    if m and not m.group().startswith("."):
+        qualifier = _CLAUSE_END_RE.split(body[m.end():], maxsplit=1)[0]
+        qualifier_ids = set(_NODE_ID_RE.findall(qualifier))
+        if _NOT_DONE_RE.search(qualifier) and (
+            not qualifier_ids or qualifier_ids.intersection(closing_ids)
+        ):
+            return []
+    return closing_ids
 
 
 def _close_completed_todos(
