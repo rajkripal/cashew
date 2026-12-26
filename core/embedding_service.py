@@ -22,6 +22,8 @@ gte-large (1024) just works.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import List, Optional, Protocol, Sequence, Union
 
 import logging
@@ -29,6 +31,33 @@ import logging
 import numpy as np
 
 from .embedding_cache import EmbeddingCache
+
+
+class ProbeEmbeddingUnavailable(Exception):
+    """A speculative query would need to load a cold local model."""
+
+
+class _ProbeEmbeddings:
+    def __init__(self) -> None:
+        self.default_service: Optional[EmbeddingService] = None
+        self.vectors: dict[EmbeddingService, dict[str, np.ndarray]] = {}
+
+
+_PROBE_EMBEDDINGS: ContextVar[Optional[_ProbeEmbeddings]] = ContextVar("_PROBE_EMBEDDINGS", default=None)
+
+
+def embedding_probe_active() -> bool:
+    return _PROBE_EMBEDDINGS.get() is not None
+
+
+@contextmanager
+def transient_query_embeddings():
+    """Memoize a query only for this call, without touching the disk cache."""
+    token = _PROBE_EMBEDDINGS.set(_ProbeEmbeddings())
+    try:
+        yield
+    finally:
+        _PROBE_EMBEDDINGS.reset(token)
 
 # Legacy constant kept for back-compat with code that imports it directly
 # (daemon, tests, permanence). It reflects MiniLM-L6-v2's dimension. New code
@@ -124,6 +153,8 @@ class LocalBackend:
 
     def _ensure_model(self) -> None:
         if self._model is None:
+            if embedding_probe_active():
+                raise ProbeEmbeddingUnavailable
             from sentence_transformers import SentenceTransformer
             self._model = SentenceTransformer(self.model_name)
 
@@ -162,10 +193,13 @@ class DaemonBackend:
     def encode(self, texts: List[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
-        from .daemon import client_request
+        from .daemon import client_request, default_socket_path
+        probe = embedding_probe_active()
+        # An older daemon must reject probes rather than process them as
+        # ordinary requests that are allowed to load a model.
         resp = client_request(
-            {"op": "embed_batch", "texts": list(texts)},
-            socket_path=self.socket_path,
+            {"op": "probe_embed_batch" if probe else "embed_batch", "texts": list(texts)},
+            socket_path=(self.socket_path or default_socket_path(create_parent=False)) if probe else self.socket_path,
         )
         if resp is None or not resp.get("ok"):
             return np.zeros((0, self.dim), dtype=np.float32)
@@ -190,7 +224,7 @@ class EmbeddingService:
         local: Optional[Backend] = None,
     ) -> None:
         self.model = model or _resolve_default_model()
-        self.cache = cache if cache is not None else EmbeddingCache()
+        self.cache = cache if cache is not None else (None if embedding_probe_active() else EmbeddingCache())
         self.daemon = daemon if daemon is not None else DaemonBackend(model_name=self.model)
         self.local = local if local is not None else LocalBackend(self.model)
 
@@ -239,7 +273,14 @@ class EmbeddingService:
                 nonempty_texts.append(t)
 
         if nonempty_texts:
-            cached = self.cache.get_many(self.model, nonempty_texts)
+            probe = _PROBE_EMBEDDINGS.get()
+            temporary = probe.vectors.setdefault(self, {}) if probe is not None else None
+            if temporary is not None:
+                cached = [temporary.get(text) for text in nonempty_texts]
+            else:
+                if self.cache is None:
+                    self.cache = EmbeddingCache()
+                cached = self.cache.get_many(self.model, nonempty_texts)
             # Defensive: prior versions of the bug could have cached a
             # wrong-dim vector under this model's namespace (e.g. MiniLM 384
             # stored under "thenlper/gte-large"). Treat dim-mismatched hits
@@ -260,7 +301,10 @@ class EmbeddingService:
                 for pos, vec in zip(miss_idx, computed):
                     results[nonempty_idx[pos]] = vec
                     to_store.append((nonempty_texts[pos], vec))
-                self.cache.put_many(self.model, to_store)
+                if temporary is not None:
+                    temporary.update(to_store)
+                else:
+                    self.cache.put_many(self.model, to_store)
 
         # Fix up any zero-vector slots whose dim doesn't match the now-known
         # model dim (rare: dim was unknown when we placed zeros, then a real
@@ -311,6 +355,11 @@ def get_default_service() -> EmbeddingService:
     global _default_service
     if _default_service is None:
         from .config import get_embedding_model
+        probe = _PROBE_EMBEDDINGS.get()
+        if probe is not None:
+            if probe.default_service is None:
+                probe.default_service = EmbeddingService(model=get_embedding_model())
+            return probe.default_service
         _default_service = EmbeddingService(model=get_embedding_model())
     return _default_service
 

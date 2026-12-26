@@ -14,6 +14,8 @@ import sys
 import argparse
 
 from .metrics import record_metric, is_metrics_enabled
+from .db import connect_readonly
+from .embedding_service import embedding_probe_active
 
 # sqlite-vec for brute-force O(N) SIMD vector scan (0.1.x, no ANN index)
 _vec_available = False
@@ -425,15 +427,17 @@ def search(db_path: str, query: str, top_k: int = 10) -> List[Tuple[str, float]]
     if not query or not query.strip():
         return []
     
-    start_time = time.perf_counter() if is_metrics_enabled() else None
+    probe = embedding_probe_active()
+    start_time = time.perf_counter() if not probe and is_metrics_enabled() else None
     used_vec = False
     
-    _ensure_embeddings_table(db_path)
+    if not probe:
+        _ensure_embeddings_table(db_path)
     
     # Embed the query
     query_embedding = np.array(embed_text(query), dtype=np.float32)
     
-    conn = sqlite3.connect(db_path)
+    conn = connect_readonly(db_path) if probe else sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout = 5000")
     
     # Try sqlite-vec first (brute-force O(N) SIMD scan). Skip when the vec table's dim doesn't

@@ -43,12 +43,13 @@ def _local_backend():
     return _backend
 
 
-def default_socket_path() -> str:
+def default_socket_path(*, create_parent: bool = True) -> str:
     env = os.environ.get("CASHEW_SOCKET")
     if env:
         return env
     base = os.environ.get("XDG_RUNTIME_DIR") or str(Path.home() / ".cashew")
-    Path(base).mkdir(parents=True, exist_ok=True)
+    if create_parent:
+        Path(base).mkdir(parents=True, exist_ok=True)
     return str(Path(base) / "daemon.sock")
 
 
@@ -62,6 +63,21 @@ def _read_request(rfile) -> Optional[dict]:
 def _write_response(wfile, payload: dict) -> None:
     wfile.write((json.dumps(payload) + "\n").encode("utf-8"))
     wfile.flush()
+
+
+def _embed_batch(backend, req: dict) -> dict:
+    texts = req.get("texts") or []
+    if not isinstance(texts, list):
+        return {"ok": False, "error": "'texts' must be a list"}
+    if not texts:
+        return {"ok": True, "result": []}
+    nonempty_idx = [i for i, t in enumerate(texts) if t and t.strip()]
+    out = [[0.0] * backend.dim for _ in texts]
+    if nonempty_idx:
+        vecs = backend.encode([texts[i] for i in nonempty_idx])
+        for i, vec in zip(nonempty_idx, vecs):
+            out[i] = vec.tolist()
+    return {"ok": True, "result": out}
 
 
 def _handle(req: dict) -> dict:
@@ -80,20 +96,18 @@ def _handle(req: dict) -> dict:
         return {"ok": True, "result": vec.tolist()}
 
     if op == "embed_batch":
-        backend = _local_backend()
-        texts = req.get("texts") or []
-        if not isinstance(texts, list):
-            return {"ok": False, "error": "'texts' must be a list"}
-        if not texts:
-            return {"ok": True, "result": []}
-        nonempty_idx = [i for i, t in enumerate(texts) if t and t.strip()]
-        nonempty_texts = [texts[i] for i in nonempty_idx]
-        out = [[0.0] * backend.dim for _ in texts]
-        if nonempty_texts:
-            vecs = backend.encode(nonempty_texts)
-            for i, vec in zip(nonempty_idx, vecs):
-                out[i] = vec.tolist()
-        return {"ok": True, "result": out}
+        return _embed_batch(_local_backend(), req)
+
+    if op == "probe_embed_batch":
+        from .embedding_service import ProbeEmbeddingUnavailable, transient_query_embeddings
+
+        if _backend is not None:
+            with transient_query_embeddings():
+                try:
+                    return _embed_batch(_backend, req)
+                except ProbeEmbeddingUnavailable:
+                    pass
+        return {"ok": False, "error": "embedding model is not warm"}
 
     if op == "context":
         from integration.session import generate_session_context
