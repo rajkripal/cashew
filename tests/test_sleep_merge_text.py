@@ -1,187 +1,187 @@
-"""Dedup keeps the newest value of an updated fact.
+"""Deduplication retains original content, event time, and indexed embeddings."""
 
-Without a model the newest node wins the keeper tiebreak. With one, the
-keeper's content becomes a merged statement dated to the cluster's newest.
-"""
-
+from contextlib import closing
 import json
 import sqlite3
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from core.decay_audit import ensure_decay_audit_schema
-from core.sleep import MAX_LLM_MERGES_PER_CYCLE, _merge_cluster, _run_dedup, run_sleep_cycle
+from core.db import ensure_schema
+from core.sleep import _merge_cluster, run_sleep_cycle
 
-OLD = ("old", "User has added 17 new postcards to their collection", "2023-08-11T15:58:00")
-NEW = ("new", "User has added 25 new postcards to their collection", "2023-11-30T03:48:00")
-MERGED = "User has added 25 new postcards to their collection as of 2023-11-30 (17 as of 2023-08-11)"
+MODEL = "all-MiniLM-L6-v2"
+OLD = "User has added 17 new postcards to their collection"
+NEW = "User has added 25 new postcards to their collection"
+EARLY = "2023-08-11T15:58:00"
+LATE = "2023-11-30T03:48:00"
+ORIGINAL, GENERATED = np.eye(2, 384, dtype=np.float32)
+RESPONSES = [
+    "I cannot confidently reconcile these notes.",
+    {"note": "The two notes cannot be reliably merged into a single fact."},
+    {"note": "User collects postcards as a hobby."},
+    {"note": "User has added 17 new postcards to their collection, not 25."},
+    {"note": "User has added 250 new postcards to their collection, not 17 or 25."},
+    {"note": "User has added 25 new postcards to their collection (previously 17)."},
+    {"note": "Completed: abcdef123456"},
+    {"keep_note": 1},
+    {"note": None},
+]
 
 
-def _db(tmp_path):
+def _connect(path):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    conn = sqlite3.connect(path)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    return conn
+
+
+def _db(tmp_path, *, duplicate=False):
     path = tmp_path / "g.db"
-    conn = sqlite3.connect(str(path))
-    conn.executescript("""
-        CREATE TABLE thought_nodes(id TEXT PRIMARY KEY, content TEXT NOT NULL,
-            node_type TEXT NOT NULL DEFAULT 'fact', timestamp TEXT, referent_time TEXT,
-            mood_state TEXT, metadata TEXT, source_file TEXT, domain TEXT DEFAULT 'user',
-            decayed INTEGER DEFAULT 0, permanent INTEGER DEFAULT 0,
-            access_count INTEGER DEFAULT 0, last_accessed TEXT, tags TEXT);
-        CREATE TABLE derivation_edges(parent_id TEXT NOT NULL, child_id TEXT NOT NULL,
-            weight REAL NOT NULL DEFAULT 1.0, reasoning TEXT,
-            PRIMARY KEY (parent_id, child_id));
-        CREATE TABLE embeddings(node_id TEXT PRIMARY KEY, vector BLOB NOT NULL,
-            model TEXT NOT NULL, updated_at TEXT NOT NULL);
-    """)
-    ensure_decay_audit_schema(conn)
-    for nid, content, ts in (OLD, NEW):
+    ensure_schema(str(path))
+    with closing(_connect(path)) as conn, conn:
         conn.execute(
-            "INSERT INTO thought_nodes(id, content, timestamp, referent_time) VALUES (?, ?, ?, ?)",
-            (nid, content, ts, ts),
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vec_embeddings USING vec0("
+            "node_id TEXT PRIMARY KEY, embedding float[384] distance_metric=cosine)"
         )
-    conn.executemany(
-        "INSERT INTO thought_nodes(id, content, timestamp) VALUES (?, ?, '2023-01-01')",
-        [("a", "User started collecting postcards again"), ("b", "User likes antique shops")],
+        for nid, text, timestamp in (("old", NEW if duplicate else OLD, EARLY), ("new", NEW, LATE)):
+            conn.execute(
+                "INSERT INTO thought_nodes (id, content, timestamp, referent_time, node_type) "
+                "VALUES (?, ?, ?, ?, 'fact')",
+                (nid, text, timestamp, LATE if duplicate else timestamp),
+            )
+            conn.execute("INSERT INTO embeddings VALUES (?,?,?,?)", (nid, ORIGINAL.tobytes(), MODEL, EARLY))
+            conn.execute("INSERT INTO vec_embeddings VALUES (?,?)", (nid, ORIGINAL.tobytes()))
+    return path
+
+
+def _snapshot(conn):
+    return tuple(tuple(conn.execute(query)) for query in (
+        "SELECT id,content,timestamp,referent_time,decayed FROM thought_nodes ORDER BY id",
+        "SELECT node_id,vector,model,updated_at FROM embeddings ORDER BY node_id",
+        "SELECT node_id,embedding FROM vec_embeddings ORDER BY node_id",
+    ))
+
+
+@pytest.mark.parametrize("answer", RESPONSES + [TimeoutError("model timed out")])
+def test_sleep_never_replaces_conflicting_source_facts(tmp_path, answer):
+    path = _db(tmp_path)
+    with closing(_connect(path)) as conn:
+        before = _snapshot(conn)
+    calls, batches = [], []
+
+    def model(prompt):
+        calls.append(prompt)
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps(answer) if isinstance(answer, dict) else answer
+
+    class Worker:
+        def encode(self, texts):
+            batches.extend(texts)
+            return np.array([GENERATED for _ in texts])
+
+    result = run_sleep_cycle(
+        db_path=str(path), model_fn=model, embedding_model=MODEL,
+        expected_dimension=384, embedding_client=Worker(), auto_embed=False,
     )
-    conn.executemany(
-        "INSERT INTO derivation_edges(parent_id, child_id) VALUES (?, ?)",
-        [("a", "old"), ("new", "b")],
-    )
-    conn.commit()
-    return path, conn
+    assert result["status"] == "completed"
+    assert result["dedup_candidates"] == 1
+    assert result["dedup_components"] == result["dedup_llm_merges"] == 0
+    assert not calls and not batches
+    with closing(_connect(path)) as conn:
+        assert _snapshot(conn) == before
+        assert conn.execute("SELECT count(*) FROM decay_audit").fetchone() == (0,)
 
 
-def _node(conn, nid):
-    return conn.execute(
-        "SELECT content, timestamp, referent_time, decayed FROM thought_nodes WHERE id=?", (nid,)
-    ).fetchone()
-
-
-def _edges(conn):
-    return set(conn.execute("SELECT parent_id, child_id FROM derivation_edges").fetchall())
-
-
-def test_keeper_tiebreak_prefers_newest(tmp_path):
-    _, conn = _db(tmp_path)
-
-    assert _merge_cluster(conn, ["old", "new"]) == "new"
-    assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
-    assert _node(conn, "old")[3] == 1
-
-
-def test_model_fn_writes_merged_text_into_keeper(tmp_path):
-    _, conn = _db(tmp_path)
-    # Access makes the older node the keeper, so the merge must carry the new value over.
-    conn.execute("UPDATE thought_nodes SET access_count=3 WHERE id='old'")
-    prompts = []
-
-    def model_fn(prompt):
-        prompts.append(prompt)
-        return f'"{MERGED}"\n'
-
-    stats = {}
-    assert _merge_cluster(conn, ["old", "new"], model_fn=model_fn, stats=stats) == "old"
-
-    assert stats == {"llm_merge_calls": 1, "llm_merges": 1}
-    assert _node(conn, "old") == (MERGED, NEW[2], NEW[2], 0)
-    assert _node(conn, "new")[3] == 1
-    assert _edges(conn) == {("a", "old"), ("old", "b")}
-    # Notes go oldest first with their dates so the model can tell which is current.
-    notes = prompts[0][prompts[0].index("NOTE 1"):]
-    assert notes.index("2023-08-11") < notes.index(OLD[1]) < notes.index("2023-11-30") < notes.index(NEW[1])
-    meta = conn.execute("SELECT metadata FROM decay_audit WHERE node_id='new'").fetchone()[0]
-    assert json.loads(meta) == {"merged_text": True}
-
-
-@pytest.mark.parametrize("model_fn", [
-    lambda p: (_ for _ in ()).throw(TimeoutError("model timed out")),
-    lambda p: "",
-    lambda p: None,
-    lambda p: "## Merged\n- " + "x" * 400,
+@pytest.mark.parametrize(("orphan_limit", "background_dream"), [
+    (None, False), (0, False), (1, False), (None, True),
 ])
-def test_failed_model_fn_falls_back_to_newest_keeper(tmp_path, model_fn):
-    _, conn = _db(tmp_path)
+def test_duplicate_keeps_existing_newest_row_and_both_vectors(tmp_path, orphan_limit, background_dream):
+    path = _db(tmp_path, duplicate=True)
+    with closing(_connect(path)) as conn:
+        before = _snapshot(conn)
+    calls, batches = [], []
 
-    stats = {}
-    assert _merge_cluster(conn, ["old", "new"], model_fn=model_fn, stats=stats) == "new"
+    class Worker:
+        def encode(self, texts):
+            batches.extend(texts)
+            return np.array([GENERATED for _ in texts])
 
-    assert stats == {"llm_merge_calls": 1}
-    assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
-    assert _node(conn, "old")[3] == 1
-    assert _edges(conn) == {("a", "new"), ("new", "b")}
-    assert conn.execute("SELECT metadata FROM decay_audit WHERE node_id='old'").fetchone()[0] is None
-
-
-def test_pinned_keeper_is_not_rewritten(tmp_path):
-    _, conn = _db(tmp_path)
-    conn.execute("UPDATE thought_nodes SET permanent=2 WHERE id='old'")
-    calls = []
-
-    assert _merge_cluster(conn, ["old", "new"], model_fn=lambda p: calls.append(p) or MERGED) == "old"
-
-    assert calls == []
-    assert _node(conn, "old") == (OLD[1], OLD[2], OLD[2], 0)
-    assert _node(conn, "new")[3] == 1
-
-
-def test_llm_merges_are_capped_per_cycle(tmp_path):
-    _, conn = _db(tmp_path)
-    n = MAX_LLM_MERGES_PER_CYCLE + 2
-    ids = []
-    for i in range(n):
-        ids += [f"x{i}", f"y{i}"]
-        conn.executemany(
-            "INSERT INTO thought_nodes(id, content, timestamp) VALUES (?, ?, ?)",
-            [(f"x{i}", f"Duplicate fact number {i}", "2024-01-01"),
-             (f"y{i}", f"Duplicate fact number {i}.", "2024-02-01")],
-        )
-    pairs = np.array([[2 * i, 2 * i + 1] for i in range(n)])
-    calls = []
-
-    stats = _run_dedup(conn, ids, pairs, model_fn=lambda p: calls.append(p) or "Merged duplicate fact text")
-
-    assert len(calls) == MAX_LLM_MERGES_PER_CYCLE
-    assert stats["llm_merges"] == MAX_LLM_MERGES_PER_CYCLE
-    assert stats["components"] == n
+    result = run_sleep_cycle(
+        db_path=str(path), model_fn=lambda prompt: calls.append(prompt),
+        embedding_model=MODEL, expected_dimension=384, embedding_client=Worker(),
+        auto_embed=False, orphan_limit=orphan_limit, background_dream=background_dream,
+    )
+    with closing(_connect(path)) as conn:
+        after = _snapshot(conn)
+        for left, right in zip(before, after):
+            assert [row for row in left if row[0] == "new"] == [row for row in right if row[0] == "new"]
+        assert [row[0] for row in after[0] if row[-1] == 1] == ["old"]
+        assert conn.execute("SELECT node_id,decay_reason FROM decay_audit").fetchall() == [("old", "dedup_loser")]
+    assert result["status"] == "completed"
+    assert result["dedup_nodes_merged"] == 1 and result["dedup_llm_merges"] == 0
+    assert not calls and not batches
 
 
-def test_sleep_cycle_merges_and_reembeds_keeper(tmp_path):
-    path, conn = _db(tmp_path)
-    vec = np.full(384, 384 ** -0.5, dtype=np.float32)
-    for nid in ("old", "new"):
-        conn.execute(
-            "INSERT INTO embeddings VALUES (?, ?, 'all-MiniLM-L6-v2', '2023-01-01')",
-            (nid, vec.tobytes()),
-        )
-    conn.commit()
-    conn.close()
-    fresh = np.full(384, 0.5, dtype=np.float32)
-
-    with (
-        patch("core.sleep._resolve_expected_dim", return_value=384),
-        patch("core.config.get_embedding_model", return_value="all-MiniLM-L6-v2"),
-        patch("core.embedding_service.LocalBackend.encode",
-              side_effect=lambda texts: np.array([fresh for _ in texts])),
-        patch("core.sleep.config") as cfg,
-    ):
-        cfg.gc_mode = "off"
-        result = run_sleep_cycle(db_path=str(path), model_fn=lambda p: MERGED)
-
-    assert result["dedup_llm_merges"] == 1
-    conn = sqlite3.connect(str(path))
-    assert _node(conn, "new")[0] == MERGED
-    blob = conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone()[0]
-    assert np.array_equal(np.frombuffer(blob, dtype=np.float32), fresh)
+@pytest.mark.parametrize(("column", "value"), [
+    ("referent_time", EARLY), ("source_file", "other.md"), ("domain", "other"),
+    ("tags", '["other"]'), ("node_type", "dream"), ("metadata", '{"confidence":"unknown"}'),
+])
+def test_identical_text_does_not_make_distinct_source_records_equivalent(tmp_path, column, value):
+    path = _db(tmp_path, duplicate=True)
+    with closing(_connect(path)) as conn, conn:
+        conn.execute(f"UPDATE thought_nodes SET {column}=? WHERE id='old'", (value,))
+        before = _snapshot(conn)
+        assert _merge_cluster(conn, ["old", "new"]) is None
+        assert _snapshot(conn) == before
 
 
-def test_cluster_with_a_dream_is_not_llm_merged(tmp_path):
-    _, conn = _db(tmp_path)
-    conn.execute("UPDATE thought_nodes SET node_type='dream' WHERE id='old'")
-    calls = []
+@pytest.mark.parametrize("marker", [False, True])
+def test_protected_evidence_is_not_deduplicated(tmp_path, marker):
+    path = _db(tmp_path, duplicate=True)
+    with closing(_connect(path)) as conn, conn:
+        if marker:
+            conn.execute("UPDATE thought_nodes SET content='Completed: abcdef123456'")
+        else:
+            conn.execute("UPDATE thought_nodes SET permanent=2")
+        assert _merge_cluster(conn, ["old", "new"]) is None
+        assert conn.execute("SELECT COUNT(*) FROM thought_nodes WHERE decayed=0").fetchone() == (2,)
 
-    assert _merge_cluster(conn, ["old", "new"], model_fn=lambda p: calls.append(p) or MERGED) == "new"
 
-    assert calls == []
-    assert _node(conn, "new")[0] == NEW[1]
-    assert _node(conn, "old")[3] == 1
+def test_failed_second_duplicate_cluster_reports_first_commit(tmp_path):
+    path = _db(tmp_path, duplicate=True)
+    with closing(_connect(path)) as conn, conn:
+        for nid in ("a", "b"):
+            conn.execute(
+                "INSERT INTO thought_nodes(id,content,node_type,timestamp,referent_time) "
+                "VALUES (?,'User has 7 stamps.','fact',?,?)", (nid, LATE, LATE),
+            )
+            conn.execute("INSERT INTO embeddings VALUES (?,?,?,?)", (nid, GENERATED.tobytes(), MODEL, EARLY))
+            conn.execute("INSERT INTO vec_embeddings VALUES (?,?)", (nid, GENERATED.tobytes()))
+        conn.execute("""
+            CREATE TRIGGER abort_second_decay BEFORE UPDATE OF decayed ON thought_nodes
+            WHEN EXISTS (SELECT 1 FROM thought_nodes WHERE decayed=1)
+            BEGIN SELECT RAISE(ABORT, 'synthetic second cluster failure'); END
+        """)
+    class Worker:
+        def encode(self, texts):
+            pytest.fail("the failed dedup cycle must not reach orphan repair")
+
+    result = run_sleep_cycle(
+        db_path=str(path), embedding_model=MODEL, expected_dimension=384,
+        embedding_client=Worker(), auto_embed=False,
+    )
+    assert result["status"] == "partial"
+    assert result["error"] == "sleep_cycle_failed"
+    assert result["dedup_components"] == result["dedup_nodes_merged"] == 1
+    assert result["dedup_llm_merges"] == 0
+    with closing(_connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM thought_nodes WHERE decayed=1").fetchone() == (1,)
+        assert conn.execute("SELECT COUNT(*) FROM decay_audit").fetchone() == (1,)
+        # Phase 9 and vec compaction have not run. Neither cluster loses its original vectors.
+        ordinary = conn.execute("SELECT node_id,vector FROM embeddings ORDER BY node_id").fetchall()
+        index = conn.execute("SELECT node_id,embedding FROM vec_embeddings ORDER BY node_id").fetchall()
+        assert ordinary == index and len(ordinary) == 4

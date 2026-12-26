@@ -57,7 +57,6 @@ ORPHANS_PER_BATCH     = 100    # conservative caller-facing encode batch
 GC_K_NODES            = 50     # random sample size for garbage collection
 GC_THRESHOLD          = 0.0    # fitness below this → collectable (config overrides)
 GC_ACCESS_FLOOR       = 3      # nodes retrieved at least this often are never GC'd
-MAX_LLM_MERGES_PER_CYCLE = 25  # model calls dedup may spend writing merged text
 PINNED                = 2      # permanent value for a manually pinned node
 DEFAULT_SLEEP_LOG_PATH = "./data/sleep_log.json"
 
@@ -645,20 +644,8 @@ def _batch_cross_links(
 
 def _merge_cluster(
     conn: sqlite3.Connection, cluster_ids: List[str],
-    model_fn=None, reembed: bool = False, stats: Optional[dict] = None,
 ) -> Optional[str]:
-    """Merge a cluster of near-duplicate nodes into the keeper.
-
-    Keeper: a permanent node always wins so duplicates collapse into it;
-    otherwise highest access_count, tiebreak newest timestamp (an updated fact
-    must not lose to the value it replaced). Rewires loser edges onto the
-    keeper, then decays the losers.
-
-    With ``model_fn``, the keeper's content is rewritten as one statement
-    combining the cluster and stating the newest value of anything that
-    changed, and its timestamp moves to the cluster's newest. A failed or unusable answer keeps the keeper's own text.
-    A manually pinned keeper is never rewritten. ``reembed`` drops the
-    keeper's stale embedding so the orphan phase encodes the new text.
+    """Collapse equivalent source records into an existing, unmodified keeper.
 
     A permanent loser (only possible when the keeper is itself permanent, i.e.
     two permanent duplicates) is absorbed: its permanent flag is cleared before
@@ -667,54 +654,42 @@ def _merge_cluster(
     """
     if len(cluster_ids) < 2:
         return None
-    stats = stats if stats is not None else {}
     ph = ",".join("?" * len(cluster_ids))
-    has_referent = "referent_time" in {
-        r[1] for r in conn.execute("PRAGMA table_info(thought_nodes)")
-    }
-    referent_col = "referent_time" if has_referent else "NULL"
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(thought_nodes)")}
+    referent_col = "referent_time" if "referent_time" in columns else "NULL"
+    source_fields = ", ".join(
+        column if column in columns else "NULL"
+        for column in ("source_file", "domain", "tags", "mood_state", "metadata")
+    )
 
     rows = conn.execute(
         f"SELECT id, content, node_type, timestamp, {referent_col}, "
-        f"COALESCE(permanent, 0) FROM thought_nodes WHERE id IN ({ph}) "
+        f"COALESCE(permanent, 0), {source_fields} "
+        f"FROM thought_nodes WHERE id IN ({ph}) AND COALESCE(decayed, 0)=0 "
         "ORDER BY COALESCE(permanent, 0) DESC, COALESCE(access_count, 0) DESC, "
         "COALESCE(timestamp, '') DESC, id",
         cluster_ids,
     ).fetchall()
-    if len(rows) < 2:
+    if len(rows) != len(set(cluster_ids)):
         return None
 
-    keeper_id, keeper_perm = rows[0][0], rows[0][5]
+    keeper_id = rows[0][0]
+    # Similarity nominates a cluster; it does not prove that texts, source
+    # metadata, or events are interchangeable. Keep the whole cluster on doubt.
+    def source_record(row):
+        return (row[1], row[2], row[4], row[4] if row[4] is not None else row[3], *row[6:])
+
+    if (
+        (rows[0][1] or "").lstrip().startswith(_COMPLETED_PREFIX)
+        or any(row[5] == PINNED for row in rows[1:])
+        or any(source_record(row) != source_record(rows[0]) for row in rows[1:])
+    ):
+        return None
     # permanent >= 1 covers both auto-promoted (1) and manually-pinned (2).
     perm = {r[0] for r in rows if r[5] >= 1}
     losers = [r[0] for r in rows[1:]]
     loser_set = set(losers)
     lp = ",".join("?" * len(losers))
-
-    merged = None
-    # Dreams are speculation; merging one with a fact would write the
-    # speculation into the fact. Clusters with a dream use the keeper rule.
-    has_dream = any(r[2] == "dream" for r in rows)
-    if model_fn is not None and keeper_perm != PINNED and not has_dream:
-        stats["llm_merge_calls"] = stats.get("llm_merge_calls", 0) + 1
-        merged = _merged_text(rows, model_fn)
-    if merged:
-        stats["llm_merges"] = stats.get("llm_merges", 0) + 1
-        newest_ts = max((r[3] for r in rows if r[3]), default=rows[0][3])
-        newest_ref = max((r[4] for r in rows if r[4]), default=None)
-        if has_referent:
-            conn.execute(
-                "UPDATE thought_nodes SET content=?, timestamp=?, "
-                "referent_time=COALESCE(?, referent_time) WHERE id=?",
-                (merged, newest_ts, newest_ref, keeper_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE thought_nodes SET content=?, timestamp=? WHERE id=?",
-                (merged, newest_ts, keeper_id),
-            )
-        if reembed:
-            _drop_embedding(conn, keeper_id)
 
     # Read all edges touching a loser, rewire the loser endpoint to the keeper.
     edges = conn.execute(
@@ -755,8 +730,6 @@ def _merge_cluster(
         meta = {}
         if lid in perm:
             meta["absorbed_permanent"] = True
-        if merged:
-            meta["merged_text"] = True
         log_decay_event(
             conn, lid, "dedup_loser",
             related_nodes={"keeper": keeper_id},
@@ -769,70 +742,15 @@ def _merge_cluster(
     return keeper_id
 
 
-def _drop_embedding(conn: sqlite3.Connection, node_id: str) -> None:
-    """Remove a node's vectors so the orphan phase re-encodes it.
-
-    The vec row goes too: vec0 rejects INSERT OR REPLACE on an existing key,
-    so a leftover row would make the orphan dual-write fail.
-    """
-    conn.execute("DELETE FROM embeddings WHERE node_id=?", (node_id,))
-    if _vec_write_capability(conn):
-        conn.execute("DELETE FROM vec_embeddings WHERE node_id=?", (node_id,))
-
-
-def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
-    """Ask the model for one statement covering a duplicate cluster.
-
-    ``rows`` are (id, content, node_type, timestamp, referent_time, permanent).
-    Returns None when the call fails or the answer is not a usable statement.
-    """
-    def when(r: tuple) -> str:
-        return str(r[4] or r[3] or "")
-
-    notes = sorted(rows, key=when)
-    prompt = (
-        "These notes were stored separately in a memory graph but are near "
-        "duplicates. Write ONE note that replaces all of them.\n\n"
-        "Rules:\n"
-        "- Keep every distinct fact, name, number and date. Drop only repetition.\n"
-        "- The notes are listed oldest first with the date each refers to. When "
-        "they disagree, state the most recent value as current and briefly note "
-        "the earlier one, e.g. \"had 17 postcards; 25 as of 2023-11-30\".\n"
-        "- Write a single self-contained statement in the same voice and style "
-        "as the notes. No preamble, no markdown, no list.\n\n"
-        "Output only the note, on a single line.\n\n"
-        + "\n\n".join(
-            f"NOTE {i} ({r[2]}, dated {when(r)[:16] or 'unknown'}):\n{r[1]}"
-            for i, r in enumerate(notes, 1)
-        )
-        + "\n"
-    )
-    try:
-        response = model_fn(prompt)
-    except Exception:
-        logger.warning("sleep: merge LLM call failed", exc_info=True)
-        return None
-    if not isinstance(response, str):
-        return None
-    text = " ".join(response.split()).strip("\"'` ")
-    longest = max(len(r[1] or "") for r in rows)
-    total = sum(len(r[1] or "") for r in rows)
-    if len(text) < min(20, longest) or len(text) > total + 200 or text[0] in "#*-":
-        logger.warning("sleep: merge LLM answer rejected (%d chars)", len(text))
-        return None
-    return text
-
-
 def _run_dedup(
     conn: sqlite3.Connection, ids: List[str], dedup_pairs: np.ndarray,
-    model_fn=None, reembed: bool = False,
+    model_fn=None, reembed: bool = False, progress: Optional[dict] = None,
 ) -> dict:
-    """Build dedup graph, extract connected components, merge each.
+    """Collapse equivalent source records without rewriting memory text.
 
-    ``model_fn`` writes merged text for up to MAX_LLM_MERGES_PER_CYCLE
-    clusters; the rest merge by keeper choice alone.
+    ``reembed`` and ``model_fn`` are accepted for compatibility but unused.
     """
-    stats = {"components": 0, "nodes_merged": 0, "llm_merge_calls": 0, "llm_merges": 0}
+    stats = {"components": 0, "nodes_merged": 0}
     if len(dedup_pairs) == 0:
         return stats
 
@@ -876,22 +794,24 @@ def _run_dedup(
 
     logger.info("sleep: %d dedup components to merge", len(components))
 
+    def commit_dedup():
+        conn.commit()
+        if progress is not None:
+            progress.update(
+                dedup_components=stats["components"],
+                dedup_nodes_merged=stats["nodes_merged"],
+            )
+
     for comp in components:
-        fn = model_fn if stats["llm_merge_calls"] < MAX_LLM_MERGES_PER_CYCLE else None
-        result = _merge_cluster(conn, comp, model_fn=fn, reembed=reembed, stats=stats)
+        result = _merge_cluster(conn, comp)
         if result:
             stats["components"] += 1
             stats["nodes_merged"] += len(comp) - 1
-        # Commit per cluster so no write lock is held across a model call.
-        if fn is not None:
-            conn.commit()
-
-    if stats["components"] > 0:
-        conn.commit()
+            commit_dedup()
 
     logger.info(
-        "sleep: dedup %d components merged (%d with merged text), %d nodes decayed",
-        stats["components"], stats["llm_merges"], stats["nodes_merged"],
+        "sleep: dedup %d components merged, %d nodes decayed",
+        stats["components"], stats["nodes_merged"],
     )
     return stats
 
@@ -1886,6 +1806,7 @@ def run_sleep_cycle(
         lifecycle hooks.
     model_fn : callable or None
         LLM callable for dream generation.  ``None`` = skip dreams.
+        Deduplication never calls it or rewrites source memory text.
     background_dream : bool
         When True, Phase 8 (dream) and Phase 9 (orphan embedding) run in a
         daemon thread instead of blocking the caller.
@@ -2092,17 +2013,9 @@ def run_sleep_cycle(
         })
 
         # Phase 3: dedup
-        dedup_stats = {"components": 0, "nodes_merged": 0, "llm_merges": 0}
+        dedup_stats = {"components": 0, "nodes_merged": 0}
         if len(dedup_pairs) > 0:
-            dedup_stats = _run_dedup(
-                conn, valid_ids, dedup_pairs,
-                model_fn=model_fn, reembed=embedding_client is not None,
-            )
-        progress.update({
-            "dedup_components": dedup_stats.get("components", 0),
-            "dedup_nodes_merged": dedup_stats.get("nodes_merged", 0),
-            "dedup_llm_merges": dedup_stats.get("llm_merges", 0),
-        })
+            dedup_stats = _run_dedup(conn, valid_ids, dedup_pairs, progress=progress)
 
         # Phase 3b: close TODOs cited by a Completed: node
         todos_closed = len(_close_completed_todos(conn))
@@ -2242,7 +2155,7 @@ def run_sleep_cycle(
             "cross_link_capped": cross_stats.get("capped", False),
             "dedup_components": dedup_stats["components"],
             "dedup_nodes_merged": dedup_stats["nodes_merged"],
-            "dedup_llm_merges": dedup_stats.get("llm_merges", 0),
+            "dedup_llm_merges": 0,
             "nodes_gc_decayed": gc_count,
             "todos_closed": todos_closed,
             "vec_rows_compacted": vec_compacted,
