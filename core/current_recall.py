@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from typing import Mapping, Optional
 
 import numpy as np
@@ -20,40 +20,38 @@ class CurrentRecallEvidence:
 
 MAX_EVIDENCE = 32
 _COSINE_BAND = 0.01
-_CURRENT_QUESTION = re.compile(r"what is (?:the |my |our )?(?:current|latest) ([a-z][a-z -]{0,95})\??", re.I)
+_CURRENT_QUESTION = re.compile(
+    r"what is (?:the |my |our )?(?:current|latest) ([^\W\d_]+(?:[ -][^\W\d_]+)*)\??", re.I
+)
 _NON_CURRENT_TERMS = {
-    "after", "ago", "and", "as", "at", "before", "compare", "during", "earlier", "ever", "for", "former", "formerly",
-    "historical", "history", "in", "last", "not", "on", "or", "past", "prior", "previous",
-    "since", "then", "until", "versus", "when", "while", "yesterday",
+    "after", "ago", "and", "as", "at", "before", "between", "by", "circa", "compare", "during",
+    "earlier", "ever", "for", "former", "formerly", "from", "historical", "history", "in",
+    "last", "month", "months", "next", "not", "now", "on", "or", "past", "prior", "previous",
+    "quarter", "quarters", "since", "this",
+    "then", "through", "to", "today", "tomorrow", "until", "versus", "vs", "week",
+    "weeks", "when", "while", "within", "year", "years", "yesterday",
+    "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may", "jun", "june",
+    "jul", "july", "aug", "august", "sep", "sept", "september", "oct", "october", "nov",
+    "november", "dec", "december", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday",
 }
-_GENERIC_TERMS = {"count", "number", "of", "the", "total"}
+_EVENT_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9](?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 
-def _words(text: str) -> list[str]:
-    return re.findall(r"[a-z]+", text.lower())
-
-
-def _normalize_topic(words: list[str]) -> set[str]:
-    return {word.removesuffix("s") if len(word) > 3 else word for word in words}
-
-
-def current_topic(query: str) -> set[str]:
-    match = _CURRENT_QUESTION.fullmatch(query.strip())
-    if match is None:
-        return set()
-    words = _words(match[1])
-    if _NON_CURRENT_TERMS.intersection(words):
-        return set()
-    return _normalize_topic(words) - _GENERIC_TERMS
-
-
-def _event_day(value: str, now: datetime) -> Optional[date]:
-    if not isinstance(value, str) or len(value) > 40 or "T" not in value:
+def _event_time(value: str, now: datetime) -> Optional[datetime]:
+    # fromisoformat accepts overflowing offset minutes. Check syntax first.
+    if (
+        not isinstance(value, str) or len(value) > 40 or value.endswith("-00:00")
+        or _EVENT_TIME.fullmatch(value) is None
+    ):
         return None
     try:
         parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-        if parsed.tzinfo is not None and parsed <= now:
-            return parsed.astimezone(timezone.utc).date()
+        if parsed <= now:
+            return parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         pass
     return None
@@ -68,30 +66,44 @@ def _valid_fact_group(value: str) -> bool:
         return False
 
 
+def current_topic(query: str) -> Optional[str]:
+    question = query.strip()
+    match = _CURRENT_QUESTION.fullmatch(question) if len(question) <= 160 else None
+    if match is None or not _valid_fact_group(match[1]):
+        return None
+    if _NON_CURRENT_TERMS.intersection(re.split("[ -]", match[1].casefold())):
+        return None
+    return match[1]
+
+
+def matches_topic(evidence: Optional[CurrentRecallEvidence], topic: str) -> bool:
+    return isinstance(evidence, CurrentRecallEvidence) and evidence.fact_group == topic
+
+
 def prefer_current(
-    topic: set[str], trusted: Mapping[str, CurrentRecallEvidence], nodes: dict,
+    topic: str, trusted: Mapping[str, CurrentRecallEvidence], nodes: dict,
     leader_id: str, leader_content: str, leader_score: float,
     query_vec: np.ndarray, query_norm: float,
 ) -> Optional[tuple[str, float]]:
-    leader = trusted[leader_id]
-    if not isinstance(leader, CurrentRecallEvidence) or not _valid_fact_group(leader.fact_group):
-        return None
     now = datetime.now(timezone.utc)
     eligible = {}
+    claims_at_time = {}
     for nid, node in nodes.items():
         evidence = trusted[nid]
         if (
-            not isinstance(evidence, CurrentRecallEvidence) or evidence.fact_group != leader.fact_group
+            not matches_topic(evidence, topic)
             or not isinstance(evidence.content, str)
             or (evidence.content, evidence.referent_time, evidence.source_file) != node["source_snapshot"]
             or node["node_type"] not in {"fact", "core_memory"}
             or evidence.source_file == "sleep_protocol"
-            or not topic <= _normalize_topic(_words(evidence.content))
         ):
             continue
-        day = _event_day(evidence.referent_time, now)
+        event_time = _event_time(evidence.referent_time, now)
+        if event_time is None:
+            continue
+        claims_at_time.setdefault(event_time, set()).add(evidence.content)
         vector = node["vector"]
-        if day is None or not isinstance(vector, bytes) or len(vector) != query_vec.nbytes:
+        if not isinstance(vector, bytes) or len(vector) != query_vec.nbytes:
             continue
         arr = np.frombuffer(vector, dtype=np.float32)
         norm = np.linalg.norm(arr)
@@ -99,18 +111,24 @@ def prefer_current(
             continue
         score = float(np.dot(query_vec, arr) / (query_norm * norm))
         if np.isfinite(score):
-            eligible[nid] = (day, score)
+            eligible[nid] = (event_time, score)
 
     if leader_id not in eligible or leader_content != nodes[leader_id]["content"]:
         return None
-    leader_day, actual_score = eligible[leader_id]
+    leader_time, actual_score = eligible[leader_id]
     if not np.isfinite(leader_score) or abs(leader_score - actual_score) > 1e-6:
         return None
-    options = [
-        nid for nid, (day, score) in eligible.items()
-        if day > leader_day and abs(score - actual_score) <= _COSINE_BAND
-    ]
-    if not options:
+    options = [nid for nid, (_, score) in eligible.items() if abs(score - actual_score) <= _COSINE_BAND]
+    latest_time = max(eligible[nid][0] for nid in options)
+    if len(claims_at_time[latest_time]) != 1:
         return None
-    winner = min(options, key=lambda nid: (-eligible[nid][0].toordinal(), -eligible[nid][1], nid))
+    if not any(eligible[nid][0].date() < latest_time.date() for nid in options):
+        return None
+    if latest_time == leader_time:
+        return leader_id, actual_score
+    if latest_time.date() == leader_time.date():
+        return None
+    winner = min(
+        (nid for nid in options if eligible[nid][0] == latest_time), key=lambda nid: (-eligible[nid][1], nid),
+    )
     return winner, eligible[winner][1]

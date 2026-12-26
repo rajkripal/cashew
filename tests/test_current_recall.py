@@ -1,16 +1,20 @@
 """Current-value recall only reorders explicitly verified source evidence."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import sqlite3
+from threading import Event
 
 import numpy as np
 import pytest
 
-from core import embeddings, retrieval
+from core import embedding_service, embeddings, metrics, retrieval
 
 
 QUERY = "What is the current postcard count?"
 OLD = "2024-02-10T00:00:00+00:00"
 NEW = "2024-11-30T00:00:00+00:00"
-PERSONAL_COUNT = "personal-postcard-count"
+PERSONAL_COUNT = "postcard count"
+REAL_EMBED_TEXT = embeddings.embed_text
 
 
 @pytest.fixture
@@ -82,6 +86,7 @@ def test_current_keeps_newer_evidence_and_old_history(graph, vec, swapped, new_s
         before = list(conn.iterdump())
     ranked = lookup(db, rows, top_k=2)
     assert [r.node_id for r in ranked] == [new, old]
+    assert [r.current_recall_verified for r in ranked] == [True, False]
     assert [r.score for r in ranked] == pytest.approx([new_similarity, 1.0])
     assert paths == [vec]
     with sqlite3.connect(db) as conn:
@@ -150,6 +155,7 @@ def test_unsafe_or_irrelevant_changes_keep_old(graph, problem):
             decayed=problem == "decayed",
             node_type={"dream": "dream", "auto-promoted-dream": "core_memory"}.get(problem, "fact"),
             source="sleep_protocol" if problem == "auto-promoted-dream" else "verified ledger",
+            fact_group="stamp count" if problem == "unrelated" else PERSONAL_COUNT,
         ),
     }
     mutations = {
@@ -194,8 +200,8 @@ def test_legacy_database_without_source_cannot_verify_current_evidence(graph):
     [
         ("shop-postcard-inventory", "A shop is selling 100 postcards"),
         ("postcard-mailing-plan", "User plans to send 100 postcards next year"),
-        ("Personal-Postcard-Count", "User's shop sells 100 postcards"),
-        ("personal-postcard-count ", "User's shop sells 100 postcards"),
+        ("Postcard count", "User's shop sells 100 postcards"),
+        ("postcard count ", "User's shop sells 100 postcards"),
         (None, "User's shop sells 100 postcards"),
         (" ", "User's shop sells 100 postcards"),
     ],
@@ -233,4 +239,263 @@ def test_fact_group_validation_is_bounded_by_utf8_bytes(graph, group, winner):
         "old": add("old", 17, OLD, fact_group=group),
         "new": add("new", 25, NEW, .995, fact_group=group),
     }
-    assert lookup(db, rows, top_k=1)[0].node_id == winner
+    query = f"What is the current {group}?" if group else QUERY
+    assert lookup(db, rows, query, top_k=1)[0].node_id == winner
+
+
+@pytest.mark.parametrize("vec", [True, False])
+@pytest.mark.parametrize(
+    "query,group,winner",
+    [
+        ("WHAT IS THE CURRENT postcard count?", "postcard count", "new"),
+        ("What is my latest Postcard count?", "Postcard count", "new"),
+        ("What is the current Postcard count?", "postcard count", "old"),
+        ("What is the current postcard count?", "postcard", "old"),
+        ("What is the current postcard count?", "postcards count", "old"),
+    ],
+)
+def test_only_question_framing_is_case_insensitive(graph, vec, query, group, winner):
+    db, add, enable_vec, paths = graph
+    rows = {"old": add("old", 17, OLD, fact_group=group), "new": add("new", 25, NEW, .995, fact_group=group)}
+    if vec:
+        enable_vec()
+    assert lookup(db, rows, query, top_k=1)[0].node_id == winner
+    assert paths == [vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+def test_requested_topic_does_not_follow_an_ordinary_leader_from_another_measurement(graph, vec):
+    db, add, enable_vec, paths = graph
+    rows = {
+        "postage-old": add("postage-old", 30, OLD, fact_group="postcard postage", claim="The postage for postcards was $30"),
+        "postage-new": add("postage-new", 40, NEW, .998, fact_group="postcard postage", claim="The postage for postcards is $40"),
+        "count-old": add("count-old", 17, OLD, .999, fact_group="postcard count"),
+        "count-new": add("count-new", 25, NEW, .995, fact_group="postcard count"),
+    }
+    if vec:
+        enable_vec()
+    assert retrieval.retrieve_recursive_bfs(db, QUERY, top_k=1)[0].node_id == "postage-old"
+    assert lookup(db, rows, top_k=1)[0].node_id == "postage-old"
+    assert paths == [vec, vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+@pytest.mark.parametrize("topic", [
+    "postcard count from February", "February postcard count", "postcard count since Monday",
+    "postcard count through April", "postcard count versus inventory", "postcard count as of the audit",
+    "postcard count this month",
+])
+def test_time_qualifier_stays_ordinary_even_when_it_matches_the_literal_group(graph, vec, topic):
+    db, add, enable_vec, paths = graph
+    query = f"What is the latest {topic}?"
+    rows = {
+        "old": add("old", 17, OLD, fact_group=topic, claim="The postcard count from February was 17"),
+        "new": add("new", 25, NEW, .995, fact_group=topic, claim="The postcard count rose from February's 17 to 25 in November"),
+    }
+    if vec:
+        enable_vec()
+    assert retrieval.retrieve_recursive_bfs(db, query, top_k=1)[0].node_id == "old"
+    assert lookup(db, rows, query, top_k=1)[0].node_id == "old"
+    assert paths == [vec, vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+@pytest.mark.parametrize("offset", ["+00:60", "-03:60", "+24:00", "-00:00"])
+def test_invalid_offset_cannot_be_normalized_into_authoritative_time(graph, vec, offset):
+    db, add, enable_vec, paths = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, f"2024-11-30T00:00:00{offset}", .995)}
+    if vec:
+        enable_vec()
+    assert lookup(db, rows, top_k=1)[0].node_id == "old"
+    assert paths == [vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+@pytest.mark.parametrize("swapped", [True, False])
+@pytest.mark.parametrize("second_score", [.995, .975])
+def test_conflicting_latest_attestations_do_not_promote_an_arbitrary_value(graph, vec, swapped, second_score):
+    db, add, enable_vec, paths = graph
+    first, second = ("a", "b") if swapped else ("b", "a")
+    rows = {
+        "old": add("old", 17, OLD),
+        first: add(first, 25, NEW, .995),
+        second: add(second, 32, "2024-11-29T19:00:00-05:00", second_score, source="other verified ledger"),
+    }
+    if vec:
+        enable_vec()
+    result = lookup(db, rows, top_k=1)[0]
+    assert (result.node_id, result.current_recall_verified) == ("old", False)
+    assert paths == [vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+def test_same_instant_agreement_does_not_suppress_current_evidence(graph, vec):
+    db, add, enable_vec, paths = graph
+    rows = {
+        "old": add("old", 17, OLD),
+        "new": add("new", 25, NEW, .995),
+        "copy": add("copy", 25, "2024-11-29T19:00:00-05:00", .994, source="other verified ledger"),
+    }
+    if vec:
+        enable_vec()
+    assert lookup(db, rows, top_k=1)[0].node_id == "new"
+    assert paths == [vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+def test_verified_marker_when_current_already_leads_cold_ranking(graph, vec, monkeypatch):
+    db, add, enable_vec, _ = graph
+    rows = {"old": add("old", 17, OLD, .995), "new": add("new", 25, NEW)}
+    if vec:
+        enable_vec()
+
+    def query_vector(text):
+        return [1, 0, 0, 0] if text == QUERY else [.995, np.sqrt(1 - .995**2), 0, 0]
+
+    monkeypatch.setattr(embeddings, "embed_text", query_vector)
+    monkeypatch.setattr(retrieval, "embed_text", query_vector)
+    stale_warm = retrieval.retrieve_recursive_bfs(db, "What was the postcard count?", top_k=1)[0]
+    ordinary = retrieval.retrieve_recursive_bfs(db, QUERY, top_k=1)[0]
+    verified = lookup(db, rows, top_k=1, probe_only=True)[0]
+    assert (stale_warm.node_id, stale_warm.current_recall_verified) == ("old", False)
+    assert (ordinary.node_id, ordinary.current_recall_verified) == ("new", False)
+    assert (verified.node_id, verified.current_recall_verified) == ("new", True)
+    assert verified.to_dict() == ordinary.to_dict()
+
+    for partial in ({"new": rows["new"]}, {**rows, "old": ("stale text", *rows["old"][1:])}):
+        result = lookup(db, partial, top_k=1, probe_only=True)[0]
+        assert (result.node_id, result.current_recall_verified) == ("new", False)
+
+
+def _use_real_embedding_service(monkeypatch):
+    monkeypatch.setattr(embeddings, "embed_text", REAL_EMBED_TEXT)
+    monkeypatch.setattr(retrieval, "embed_text", REAL_EMBED_TEXT)
+    monkeypatch.setenv("CASHEW_METRICS", "1")
+    for module in (embeddings, retrieval):
+        monkeypatch.setattr(module, "record_metric", metrics.record_metric)
+        monkeypatch.setattr(module, "is_metrics_enabled", metrics.is_metrics_enabled)
+
+
+class _FixtureBackend:
+    dim = 4
+
+    def encode(self, texts):
+        return np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (len(texts), 1))
+
+
+@pytest.mark.parametrize("vec", [True, False])
+def test_probe_skips_metrics_lazy_ddl_and_cold_persistent_cache(graph, vec, tmp_path, monkeypatch):
+    db, add, enable_vec, _ = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, NEW, .995)}
+    if vec:
+        enable_vec()
+    with sqlite3.connect(db) as conn:
+        conn.execute("ALTER TABLE thought_nodes DROP COLUMN last_updated")
+    graph_bytes = Path(db).read_bytes()
+
+    _use_real_embedding_service(monkeypatch)
+    cache = tmp_path / "unused-cache.db"
+    monkeypatch.setenv("CASHEW_EMBD_CACHE", str(cache))
+    monkeypatch.setattr(embedding_service, "_default_service", None)
+    monkeypatch.setattr(embedding_service, "DaemonBackend", lambda **_kwargs: _FixtureBackend())
+    monkeypatch.setattr(embedding_service, "LocalBackend", lambda _model: _FixtureBackend())
+    result = lookup(db, rows, top_k=1, probe_only=True)[0]
+    assert (result.node_id, result.current_recall_verified) == ("new", True)
+    assert not cache.exists()
+    assert Path(db).read_bytes() == graph_bytes
+    assert embedding_service._default_service is None
+
+    assert retrieval.retrieve_recursive_bfs(db, QUERY, top_k=1)[0].node_id == "old"
+    with sqlite3.connect(db) as conn:
+        recorded = conn.execute("SELECT metric_type,metadata FROM metrics ORDER BY id").fetchall()
+        assert [row[0] for row in recorded] == ["search", "retrieval"]
+        assert f'"used_sqlite_vec": {str(vec).lower()}' in recorded[0][1]
+        assert "last_updated" in [row[1] for row in conn.execute("PRAGMA table_info(thought_nodes)")]
+    with sqlite3.connect(cache) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM embedding_cache").fetchone() == (1,)
+
+
+def test_probe_context_reaches_active_wrapper_and_does_not_affect_another_thread(graph, tmp_path, monkeypatch):
+    db, add, _, _ = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, NEW, .995)}
+    _use_real_embedding_service(monkeypatch)
+    started, finish = Event(), Event()
+    seen = []
+
+    class BlockingBackend(_FixtureBackend):
+        def encode(self, texts):
+            if texts == [QUERY]:
+                started.set()
+                assert finish.wait(5)
+            return super().encode(texts)
+
+    cache = embedding_service.EmbeddingCache(str(tmp_path / "cache.db"))
+    service = embedding_service.EmbeddingService(cache=cache, daemon=BlockingBackend(), local=_FixtureBackend())
+
+    class WrappedService:
+        def embed(self, text):
+            seen.append((text, embedding_service.embedding_probe_active()))
+            return service.embed(text)
+
+    monkeypatch.setattr(embedding_service, "_default_service", WrappedService())
+    ordinary_query = "What was the postcard count?"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(lookup, db, rows, top_k=1, probe_only=True)
+        try:
+            assert started.wait(5)
+            assert retrieval.retrieve_recursive_bfs(db, ordinary_query, top_k=1)[0].node_id == "old"
+            assert cache.get(service.model, ordinary_query) is not None
+        finally:
+            finish.set()
+        assert pending.result(timeout=5)[0].current_recall_verified
+    assert cache.get(service.model, QUERY) is None
+    assert seen.count((QUERY, True)) == 2
+    assert (ordinary_query, False) in seen
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT metric_type FROM metrics ORDER BY id").fetchall() == [("search",), ("retrieval",)]
+
+
+def test_probe_context_resets_on_exception(graph, tmp_path, monkeypatch):
+    db, add, _, _ = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, NEW, .995)}
+    _use_real_embedding_service(monkeypatch)
+
+    class FailingProbeBackend(_FixtureBackend):
+        def encode(self, texts):
+            if embedding_service.embedding_probe_active():
+                raise RuntimeError("synthetic worker failure")
+            return super().encode(texts)
+
+    cache = embedding_service.EmbeddingCache(str(tmp_path / "cache.db"))
+    raw = embedding_service.EmbeddingService(cache=cache, daemon=FailingProbeBackend(), local=_FixtureBackend())
+    monkeypatch.setattr(embedding_service, "_default_service", raw)
+    with pytest.raises(RuntimeError, match="synthetic worker failure"):
+        lookup(db, rows, top_k=1, probe_only=True)
+    assert not embedding_service.embedding_probe_active()
+    assert cache.size() == 0
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name='metrics'").fetchall() == []
+    assert retrieval.retrieve_recursive_bfs(db, QUERY, top_k=1)[0].node_id == "old"
+    assert cache.size() == 1
+
+
+def test_probe_abstains_without_loading_a_cold_local_model(graph, tmp_path, monkeypatch):
+    db, add, _, _ = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, NEW, .995)}
+    _use_real_embedding_service(monkeypatch)
+
+    class UnavailableDaemon(_FixtureBackend):
+        def encode(self, texts):
+            return np.empty((0, 4), dtype=np.float32)
+
+    untouched = Path(db).read_bytes()
+    cache_path = tmp_path / "should-not-exist.db"
+    monkeypatch.setenv("CASHEW_EMBD_CACHE", str(cache_path))
+    monkeypatch.setattr(embedding_service, "_default_service", None)
+    monkeypatch.setattr(embedding_service, "DaemonBackend", lambda **_kwargs: UnavailableDaemon())
+    local = embedding_service.LocalBackend("thenlper/gte-large")
+    monkeypatch.setattr(embedding_service, "LocalBackend", lambda _model: local)
+    assert lookup(db, rows, top_k=1, probe_only=True) == []
+    assert local._model is None
+    assert not cache_path.exists()
+    assert Path(db).read_bytes() == untouched

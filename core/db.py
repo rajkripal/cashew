@@ -102,6 +102,11 @@ def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
     return _get_connection(path)
 
 
+def connect_readonly(db_path: str) -> sqlite3.Connection:
+    """Open an existing graph without initializing or creating anything."""
+    return sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+
+
 @contextmanager
 def transaction(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     """Context manager yielding a connection.

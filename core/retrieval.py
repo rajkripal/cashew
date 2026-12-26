@@ -9,14 +9,16 @@ import json
 import time
 from typing import List, Dict, Mapping, Optional
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import sys
 import argparse
 
 import numpy as np
 from .embeddings import search as embedding_search, embed_text
 from .metrics import record_metric, is_metrics_enabled
-from .current_recall import CurrentRecallEvidence, MAX_EVIDENCE, current_topic, prefer_current
+from .current_recall import CurrentRecallEvidence, MAX_EVIDENCE, current_topic, matches_topic, prefer_current
+from .db import connect_readonly
+from .embedding_service import ProbeEmbeddingUnavailable, embedding_probe_active, transient_query_embeddings
 
 @dataclass
 class RetrievalResult:
@@ -26,6 +28,7 @@ class RetrievalResult:
     domain: str
     score: float
     path: List[str]  # How this node was reached (for graph walk results)
+    current_recall_verified: bool = field(default=False, kw_only=True)
     
     def to_dict(self) -> dict:
         return {
@@ -39,7 +42,7 @@ class RetrievalResult:
 
 def _get_connection(db_path: str) -> sqlite3.Connection:
     """Get database connection"""
-    conn = sqlite3.connect(db_path)
+    conn = connect_readonly(db_path) if embedding_probe_active() else sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
@@ -365,7 +368,8 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
                            picks_per_hop: int = 3, max_depth: int = 3,
                            domain: Optional[str] = None, tags: Optional[List[str]] = None,
                            exclude_tags: Optional[List[str]] = None, *,
-                           trusted_evidence: Optional[Mapping[str, CurrentRecallEvidence]] = None) -> List[RetrievalResult]:
+                           trusted_evidence: Optional[Mapping[str, CurrentRecallEvidence]] = None,
+                           probe_only: bool = False) -> List[RetrievalResult]:
     """
     Recursive BFS retrieval: seed by embedding similarity, then explore neighbors
     guided by embedding scores, picking the best at each hop. All traversed nodes
@@ -384,22 +388,40 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
         trusted_evidence: Independently verified source snapshots by node ID
             (maximum 32). For explicit current/latest questions only, a newer
             UTC event day may lead within 0.01 true cosine of the ordinary
-            winner. Both records must match the requested topic, their stored
-            snapshots and the same explicit owner-assigned fact group (a
-            nonblank exact string of at most 128 UTF-8 bytes). The group
-            identifies the same subject, property, scope and units; Cashew
-            neither infers nor persists it. Do not build this mapping from
-            unverified graph rows or model output.
+            winner. The captured topic phrase must exactly match both
+            owner-assigned fact groups (case-sensitive, up to 128 UTF-8
+            bytes), and source snapshots must still match the stored rows.
+            The group identifies the same subject, property, scope and units;
+            Cashew neither infers nor persists it. Conflicting statements at
+            the same latest instant leave ordinary recall unchanged. Do not
+            build this mapping from unverified graph rows or model output.
+        probe_only: Speculative query against existing storage. Do not prepare
+            schema, record metrics, touch the persistent embedding cache, or
+            load a cold local model.
 
     Returns:
-        List of RetrievalResult objects ranked by cosine similarity
+        Ranked RetrievalResult objects. Only a resolved, unambiguous newest
+        leader can carry current_recall_verified, requiring comparable
+        verified evidence on at least two UTC days. to_dict() retains its
+        existing fields.
     """
     if not query or not query.strip():
         return []
 
+    if probe_only:
+        with transient_query_embeddings():
+            try:
+                return retrieve_recursive_bfs(
+                    db_path, query, top_k, n_seeds, picks_per_hop, max_depth, domain, tags, exclude_tags,
+                    trusted_evidence=trusted_evidence,
+                )
+            except ProbeEmbeddingUnavailable:
+                return []
+
     # Start timing if metrics are enabled
-    start_time = time.perf_counter() if is_metrics_enabled() else None
-    embed_start = time.perf_counter() if is_metrics_enabled() else None
+    collect_metrics = not embedding_probe_active() and is_metrics_enabled()
+    start_time = time.perf_counter() if collect_metrics else None
+    embed_start = time.perf_counter() if collect_metrics else None
 
     # Step 1: Seed. Find top N entry points via embedding search (brute-force O(N) scan with sqlite-vec)
     seed_results = embedding_search(db_path, query, top_k=n_seeds)
@@ -410,16 +432,16 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
     seed_scores = {nid: score for nid, score in seed_results}
     candidates = set(seeds)
     
-    search_time = (time.perf_counter() - embed_start) * 1000 if is_metrics_enabled() else 0
+    search_time = (time.perf_counter() - embed_start) * 1000 if collect_metrics else 0
 
     # Embed the query for BFS neighbor scoring
-    embed_start2 = time.perf_counter() if is_metrics_enabled() else None
+    embed_start2 = time.perf_counter() if collect_metrics else None
     query_vec = np.array(embed_text(query), dtype=np.float32)
     query_norm = np.linalg.norm(query_vec)
     if query_norm == 0:
         return []
     
-    embed_time = (time.perf_counter() - embed_start2) * 1000 if is_metrics_enabled() else 0
+    embed_time = (time.perf_counter() - embed_start2) * 1000 if collect_metrics else 0
 
     conn = _get_connection(db_path)
     cursor = conn.cursor()
@@ -470,7 +492,7 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
         return float(np.dot(query_vec, vec) / (query_norm * nv))
 
     # Step 2: Recursive BFS — explore from seeds
-    bfs_start = time.perf_counter() if is_metrics_enabled() else None
+    bfs_start = time.perf_counter() if collect_metrics else None
     initial_seed_count = len(seeds)
     
     frontier = list(seeds)
@@ -489,7 +511,7 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
         if not frontier:
             break
 
-    bfs_time = (time.perf_counter() - bfs_start) * 1000 if is_metrics_enabled() else 0
+    bfs_time = (time.perf_counter() - bfs_start) * 1000 if collect_metrics else 0
     bfs_explored = len(candidates)
 
     # The final ranking below scores every candidate by true cosine — seeds
@@ -532,7 +554,8 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
 
     if (
         results and trusted_evidence and 2 <= len(trusted_evidence) <= MAX_EVIDENCE
-        and results[0].node_id in trusted_evidence and (topic := current_topic(query))
+        and (topic := current_topic(query))
+        and matches_topic(trusted_evidence.get(results[0].node_id), topic)
     ):
         # Check verified IDs directly so seed limits cannot hide near-ties.
         evidence_nodes = _load_node_details(
@@ -546,12 +569,18 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
         )
         if preferred is not None:
             nid, score = preferred
-            node = evidence_nodes[nid]
-            winner = RetrievalResult(nid, node["content"], node["node_type"], node["domain"], score, [nid])
-            results = ([winner] + [result for result in results if result.node_id != nid])[:top_k]
+            if nid == leader.node_id:
+                results[0] = replace(leader, current_recall_verified=True)
+            else:
+                node = evidence_nodes[nid]
+                winner = RetrievalResult(
+                    nid, node["content"], node["node_type"], node["domain"], score, [nid],
+                    current_recall_verified=True,
+                )
+                results = ([winner] + [result for result in results if result.node_id != nid])[:top_k]
 
     # Record metrics if enabled
-    if is_metrics_enabled() and start_time is not None:
+    if start_time is not None:
         total_time = (time.perf_counter() - start_time) * 1000
         
         # Calculate overlap ratio: how many results were seeds vs BFS-discovered
