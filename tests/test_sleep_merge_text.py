@@ -78,10 +78,12 @@ def test_model_fn_writes_merged_text_into_keeper(tmp_path):
 
     def model_fn(prompt):
         prompts.append(prompt)
-        return f'"{MERGED}"\n'
+        return json.dumps({"note": MERGED})
 
     stats = {}
-    assert _merge_cluster(conn, ["old", "new"], model_fn=model_fn, stats=stats) == "old"
+    assert _merge_cluster(
+        conn, ["old", "new"], model_fn=model_fn, reembed=True, stats=stats,
+    ) == "old"
 
     assert stats == {"llm_merge_calls": 1, "llm_merges": 1}
     assert _node(conn, "old") == (MERGED, NEW[2], NEW[2], 0)
@@ -104,7 +106,9 @@ def test_failed_model_fn_falls_back_to_newest_keeper(tmp_path, model_fn):
     _, conn = _db(tmp_path)
 
     stats = {}
-    assert _merge_cluster(conn, ["old", "new"], model_fn=model_fn, stats=stats) == "new"
+    assert _merge_cluster(
+        conn, ["old", "new"], model_fn=model_fn, reembed=True, stats=stats,
+    ) == "new"
 
     assert stats == {"llm_merge_calls": 1}
     assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
@@ -118,7 +122,10 @@ def test_pinned_keeper_is_not_rewritten(tmp_path):
     conn.execute("UPDATE thought_nodes SET permanent=2 WHERE id='old'")
     calls = []
 
-    assert _merge_cluster(conn, ["old", "new"], model_fn=lambda p: calls.append(p) or MERGED) == "old"
+    assert _merge_cluster(
+        conn, ["old", "new"], reembed=True,
+        model_fn=lambda p: calls.append(p) or json.dumps({"note": MERGED}),
+    ) == "old"
 
     assert calls == []
     assert _node(conn, "old") == (OLD[1], OLD[2], OLD[2], 0)
@@ -139,40 +146,88 @@ def test_llm_merges_are_capped_per_cycle(tmp_path):
     pairs = np.array([[2 * i, 2 * i + 1] for i in range(n)])
     calls = []
 
-    stats = _run_dedup(conn, ids, pairs, model_fn=lambda p: calls.append(p) or "Merged duplicate fact text")
+    stats = _run_dedup(
+        conn, ids, pairs, reembed=True,
+        model_fn=lambda p: calls.append(p) or json.dumps({"note": "Merged duplicate fact text"}),
+    )
 
     assert len(calls) == MAX_LLM_MERGES_PER_CYCLE
     assert stats["llm_merges"] == MAX_LLM_MERGES_PER_CYCLE
     assert stats["components"] == n
 
 
-def test_sleep_cycle_merges_and_reembeds_keeper(tmp_path):
+@pytest.mark.parametrize("failure", [None, RuntimeError, KeyboardInterrupt, sqlite3.IntegrityError])
+def test_sleep_cycle_merges_and_invalidates_both_indexes(tmp_path, failure):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
     path, conn = _db(tmp_path)
     vec = np.full(384, 384 ** -0.5, dtype=np.float32)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    conn.execute(
+        "CREATE VIRTUAL TABLE vec_embeddings USING vec0("
+        "node_id TEXT PRIMARY KEY, embedding float[384] distance_metric=cosine)"
+    )
     for nid in ("old", "new"):
         conn.execute(
             "INSERT INTO embeddings VALUES (?, ?, 'all-MiniLM-L6-v2', '2023-01-01')",
             (nid, vec.tobytes()),
         )
+        conn.execute("INSERT INTO vec_embeddings VALUES (?, ?)", (nid, vec.tobytes()))
+    if failure is sqlite3.IntegrityError:
+        conn.execute(
+            "CREATE TRIGGER abort_delete BEFORE DELETE ON embeddings "
+            "WHEN OLD.node_id='new' BEGIN SELECT RAISE(ABORT, 'synthetic delete failure'); END"
+        )
     conn.commit()
     conn.close()
     fresh = np.full(384, 0.5, dtype=np.float32)
 
-    with (
-        patch("core.sleep._resolve_expected_dim", return_value=384),
-        patch("core.config.get_embedding_model", return_value="all-MiniLM-L6-v2"),
-        patch("core.embedding_service.LocalBackend.encode",
-              side_effect=lambda texts: np.array([fresh for _ in texts])),
-        patch("core.sleep.config") as cfg,
-    ):
-        cfg.gc_mode = "off"
-        result = run_sleep_cycle(db_path=str(path), model_fn=lambda p: MERGED)
+    class Worker:
+        def encode(self, texts):
+            assert MERGED in texts
+            if failure is not None:
+                raise failure
+            return np.array([fresh for _ in texts])
 
-    assert result["dedup_llm_merges"] == 1
+    def run():
+        return run_sleep_cycle(
+            db_path=str(path),
+            model_fn=lambda _: json.dumps({"note": MERGED}),
+            embedding_model="all-MiniLM-L6-v2",
+            expected_dimension=384,
+            embedding_client=Worker(),
+            auto_embed=False,
+        )
+
+    if failure is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        result = run()
+        if failure is sqlite3.IntegrityError:
+            assert result["dedup_llm_merges"] == 0
+            assert result["error"] == "sleep_cycle_failed"
+        else:
+            assert result["dedup_llm_merges"] == 1
+        if failure is RuntimeError:
+            assert result["status"] == "partial"
+            assert result["error"] == "orphan_write_failed"
+
     conn = sqlite3.connect(str(path))
-    assert _node(conn, "new")[0] == MERGED
-    blob = conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone()[0]
-    assert np.array_equal(np.frombuffer(blob, dtype=np.float32), fresh)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    assert _node(conn, "new")[0] == (NEW[1] if failure is sqlite3.IntegrityError else MERGED)
+    ordinary = conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone()
+    vec_index = conn.execute("SELECT embedding FROM vec_embeddings WHERE node_id='new'").fetchone()
+    assert ordinary == vec_index
+    if failure is sqlite3.IntegrityError:
+        assert ordinary == (vec.tobytes(),)
+        assert _node(conn, "old") == (OLD[1], OLD[2], OLD[2], 0)
+    else:
+        assert ordinary == ((fresh.tobytes(),) if failure is None else None)
+    conn.close()
 
 
 def test_cluster_with_a_dream_is_not_llm_merged(tmp_path):
@@ -180,8 +235,87 @@ def test_cluster_with_a_dream_is_not_llm_merged(tmp_path):
     conn.execute("UPDATE thought_nodes SET node_type='dream' WHERE id='old'")
     calls = []
 
-    assert _merge_cluster(conn, ["old", "new"], model_fn=lambda p: calls.append(p) or MERGED) == "new"
+    assert _merge_cluster(
+        conn, ["old", "new"], reembed=True,
+        model_fn=lambda p: calls.append(p) or json.dumps({"note": MERGED}),
+    ) == "new"
 
     assert calls == []
     assert _node(conn, "new")[0] == NEW[1]
     assert _node(conn, "old")[3] == 1
+
+
+@pytest.mark.parametrize("refusal", [
+    "I cannot confidently reconcile these notes.",
+    '{"note": "I cannot confidently reconcile these notes."}',
+    '{"note": null}',
+])
+def test_refusal_keeps_existing_fact(tmp_path, refusal):
+    _, conn = _db(tmp_path)
+    stats = {}
+
+    assert _merge_cluster(
+        conn, ["old", "new"], model_fn=lambda _: refusal, reembed=True, stats=stats,
+    ) == "new"
+
+    assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
+    assert _node(conn, "old") == (OLD[1], OLD[2], OLD[2], 1)
+    assert stats == {"llm_merge_calls": 1}
+
+
+def test_cycle_without_worker_keeps_fact_and_embedding(tmp_path, monkeypatch):
+    path, conn = _db(tmp_path)
+    vec = np.full(384, 384 ** -0.5, dtype=np.float32).tobytes()
+    for nid in ("old", "new"):
+        conn.execute(
+            "INSERT INTO embeddings VALUES (?, ?, 'all-MiniLM-L6-v2', '2023-01-01')",
+            (nid, vec),
+        )
+    conn.commit()
+    conn.close()
+    calls = []
+    from core.model_profiles import get_active_profile
+
+    profile = get_active_profile("all-MiniLM-L6-v2")
+    monkeypatch.setattr("core.sleep._get_active_profile", lambda _: profile)
+    result = run_sleep_cycle(
+        db_path=str(path), model_fn=lambda p: calls.append(p) or json.dumps({"note": MERGED}),
+        auto_embed=False,
+    )
+
+    with sqlite3.connect(path) as conn:
+        assert result["dedup_components"] == 1
+        assert result["dedup_llm_merges"] == 0
+        assert calls == []
+        assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
+        assert conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone() == (vec,)
+
+
+def test_unavailable_vec_index_prevents_text_rewrite(tmp_path):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    _, conn = _db(tmp_path)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    conn.execute(
+        "CREATE VIRTUAL TABLE vec_embeddings USING vec0("
+        "node_id TEXT PRIMARY KEY, embedding float[384] distance_metric=cosine)"
+    )
+    vec = np.full(384, 384 ** -0.5, dtype=np.float32).tobytes()
+    conn.execute(
+        "INSERT INTO embeddings VALUES ('new', ?, 'all-MiniLM-L6-v2', '2023-01-01')",
+        (vec,),
+    )
+    conn.execute("INSERT INTO vec_embeddings VALUES ('new', ?)", (vec,))
+    stats = {}
+
+    with patch("core.sleep._vec_write_capability", return_value=False):
+        assert _merge_cluster(
+            conn, ["old", "new"], model_fn=lambda _: json.dumps({"note": MERGED}),
+            reembed=True, stats=stats,
+        ) == "new"
+
+    assert _node(conn, "new") == (NEW[1], NEW[2], NEW[2], 0)
+    assert stats.get("llm_merges", 0) == 0
+    assert conn.execute("SELECT vector FROM embeddings WHERE node_id='new'").fetchone() == (vec,)
+    assert conn.execute("SELECT embedding FROM vec_embeddings WHERE node_id='new'").fetchone() == (vec,)

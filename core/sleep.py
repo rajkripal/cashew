@@ -654,11 +654,11 @@ def _merge_cluster(
     must not lose to the value it replaced). Rewires loser edges onto the
     keeper, then decays the losers.
 
-    With ``model_fn``, the keeper's content is rewritten as one statement
-    combining the cluster and stating the newest value of anything that
-    changed, and its timestamp moves to the cluster's newest. A failed or unusable answer keeps the keeper's own text.
-    A manually pinned keeper is never rewritten. ``reembed`` drops the
-    keeper's stale embedding so the orphan phase encodes the new text.
+    With ``model_fn`` and ``reembed``, a usable answer can replace the keeper's
+    content and move its timestamp to the cluster's newest. This requires
+    invalidating both indexes in the same transaction as the rewrite, so the
+    orphan phase can encode the new text. A manually pinned keeper is never
+    rewritten.
 
     A permanent loser (only possible when the keeper is itself permanent, i.e.
     two permanent duplicates) is absorbed: its permanent flag is cleared before
@@ -695,9 +695,11 @@ def _merge_cluster(
     # Dreams are speculation; merging one with a fact would write the
     # speculation into the fact. Clusters with a dream use the keeper rule.
     has_dream = any(r[2] == "dream" for r in rows)
-    if model_fn is not None and keeper_perm != PINNED and not has_dream:
+    if model_fn is not None and reembed and keeper_perm != PINNED and not has_dream:
         stats["llm_merge_calls"] = stats.get("llm_merge_calls", 0) + 1
         merged = _merged_text(rows, model_fn)
+        if merged and not _drop_embedding(conn, keeper_id):
+            merged = None
     if merged:
         stats["llm_merges"] = stats.get("llm_merges", 0) + 1
         newest_ts = max((r[3] for r in rows if r[3]), default=rows[0][3])
@@ -713,8 +715,6 @@ def _merge_cluster(
                 "UPDATE thought_nodes SET content=?, timestamp=? WHERE id=?",
                 (merged, newest_ts, keeper_id),
             )
-        if reembed:
-            _drop_embedding(conn, keeper_id)
 
     # Read all edges touching a loser, rewire the loser endpoint to the keeper.
     edges = conn.execute(
@@ -769,15 +769,25 @@ def _merge_cluster(
     return keeper_id
 
 
-def _drop_embedding(conn: sqlite3.Connection, node_id: str) -> None:
-    """Remove a node's vectors so the orphan phase re-encodes it.
-
-    The vec row goes too: vec0 rejects INSERT OR REPLACE on an existing key,
-    so a leftover row would make the orphan dual-write fail.
-    """
-    conn.execute("DELETE FROM embeddings WHERE node_id=?", (node_id,))
-    if _vec_write_capability(conn):
+def _drop_embedding(conn: sqlite3.Connection, node_id: str) -> bool:
+    """Invalidate every existing index, or leave both unchanged."""
+    has_vec = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_embeddings'"
+    ).fetchone() is not None
+    if has_vec:
+        if not _vec_write_capability(conn):
+            return False
         conn.execute("DELETE FROM vec_embeddings WHERE node_id=?", (node_id,))
+    conn.execute("DELETE FROM embeddings WHERE node_id=?", (node_id,))
+    return True
+
+
+_MERGE_REFUSAL = re.compile(
+    r"^(?:(?:I['’]m\s+)?sorry[,.]?\s+)?"
+    r"I\s+(?:cannot|can['’]t|am\s+unable\s+to|do\s+not\s+have\s+enough)\b"
+    r".{0,100}\b(?:merge|combine|reconcile|consolidate|summarize)\b",
+    re.IGNORECASE,
+)
 
 
 def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
@@ -800,7 +810,8 @@ def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
         "the earlier one, e.g. \"had 17 postcards; 25 as of 2023-11-30\".\n"
         "- Write a single self-contained statement in the same voice and style "
         "as the notes. No preamble, no markdown, no list.\n\n"
-        "Output only the note, on a single line.\n\n"
+        'Return only a JSON object: {"note": "your merged statement"}. '
+        'If you cannot safely merge the notes, return {"note": null}.\n\n'
         + "\n\n".join(
             f"NOTE {i} ({r[2]}, dated {when(r)[:16] or 'unknown'}):\n{r[1]}"
             for i, r in enumerate(notes, 1)
@@ -814,10 +825,24 @@ def _merged_text(rows: List[tuple], model_fn) -> Optional[str]:
         return None
     if not isinstance(response, str):
         return None
-    text = " ".join(response.split()).strip("\"'` ")
+    try:
+        answer = json.loads(response)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(answer, dict) or set(answer) != {"note"}:
+        return None
+    if not isinstance(answer["note"], str):
+        return None
+    text = " ".join(answer["note"].split()).strip()
     longest = max(len(r[1] or "") for r in rows)
     total = sum(len(r[1] or "") for r in rows)
-    if len(text) < min(20, longest) or len(text) > total + 200 or text[0] in "#*-":
+    if (
+        not text
+        or len(text) < min(20, longest)
+        or len(text) > total + 200
+        or text[0] in "#*-"
+        or _MERGE_REFUSAL.search(text)
+    ):
         logger.warning("sleep: merge LLM answer rejected (%d chars)", len(text))
         return None
     return text
@@ -829,8 +854,8 @@ def _run_dedup(
 ) -> dict:
     """Build dedup graph, extract connected components, merge each.
 
-    ``model_fn`` writes merged text for up to MAX_LLM_MERGES_PER_CYCLE
-    clusters; the rest merge by keeper choice alone.
+    With re-embedding available, ``model_fn`` can write merged text for up to
+    MAX_LLM_MERGES_PER_CYCLE clusters. The rest merge by keeper choice alone.
     """
     stats = {"components": 0, "nodes_merged": 0, "llm_merge_calls": 0, "llm_merges": 0}
     if len(dedup_pairs) == 0:
@@ -877,7 +902,7 @@ def _run_dedup(
     logger.info("sleep: %d dedup components to merge", len(components))
 
     for comp in components:
-        fn = model_fn if stats["llm_merge_calls"] < MAX_LLM_MERGES_PER_CYCLE else None
+        fn = model_fn if reembed and stats["llm_merge_calls"] < MAX_LLM_MERGES_PER_CYCLE else None
         result = _merge_cluster(conn, comp, model_fn=fn, reembed=reembed, stats=stats)
         if result:
             stats["components"] += 1
