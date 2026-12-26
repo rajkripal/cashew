@@ -1365,11 +1365,13 @@ def test_public_cycle_repairs_orphan_before_anchor_requirement(tmp_path):
     assert client.calls == [["orphan"]]
     assert result["orphans_embedded"] == 2
     assert result["nodes_selected"] == 2
-    assert result["dedup_nodes_merged"] == 1
+    assert result["dedup_nodes_merged"] == 0
     check = sqlite3.connect(str(tmp_path / "orphans.db"))
     from core.embeddings import _load_vec
     _load_vec(check)
-    assert check.execute("SELECT count(*) FROM vec_embeddings").fetchone()[0] == 1
+    assert check.execute("SELECT node_id FROM vec_embeddings ORDER BY node_id").fetchall() == [
+        ("anchor",), ("n1",),
+    ]
     check.close()
 
 

@@ -453,17 +453,28 @@ def test_batch_cross_links_skips_existing_edges(db_with_embeddings):
 # ── _run_dedup / _merge_cluster ──────────────────────────────────────────
 
 
-def test_merge_cluster_basic(db_with_embeddings):
-    """Two near-duplicate nodes should merge into one."""
+@pytest.mark.parametrize(("other_text", "equivalent"), [
+    ("The build is broken on main", True),
+    ("Build broken on main branch since Tuesday", False),
+])
+def test_merge_cluster_basic(db_with_embeddings, other_text, equivalent):
+    """Similar notes are distinct unless their source records agree."""
     conn = sqlite3.connect(db_with_embeddings)
     # Add two near-duplicate nodes
     _insert_node(conn, "dup_a", "The build is broken on main", "observation",
                  access_count=2)
-    _insert_node(conn, "dup_b", "Build broken on main branch since Tuesday",
-                 "observation", access_count=5)
+    _insert_node(conn, "dup_b", other_text, "observation", access_count=5)
+    conn.execute("UPDATE thought_nodes SET timestamp='2024-01-01' WHERE id IN ('dup_a','dup_b')")
     conn.commit()
 
     keeper = _merge_cluster(conn, ["dup_a", "dup_b"])
+    if not equivalent:
+        assert keeper is None
+        assert conn.execute(
+            "SELECT COUNT(*) FROM thought_nodes WHERE id IN ('dup_a','dup_b') AND decayed=0"
+        ).fetchone() == (2,)
+        conn.close()
+        return
     assert keeper is not None
 
     # The loser (lower access_count) should be decayed; keeper lives
