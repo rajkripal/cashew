@@ -10,6 +10,7 @@ from core import embeddings, retrieval
 QUERY = "What is the current postcard count?"
 OLD = "2024-02-10T00:00:00+00:00"
 NEW = "2024-11-30T00:00:00+00:00"
+PERSONAL_COUNT = "personal-postcard-count"
 
 
 @pytest.fixture
@@ -36,8 +37,9 @@ def graph(tmp_path, monkeypatch):
         """)
 
     def add(nid, count, date, similarity=1.0, *, subject="postcards", access=1, domain="collecting",
-            tags="public", decayed=0, source="verified ledger", node_type="fact"):
-        text = f"User has added {count} new {subject} to their collection"
+            tags="public", decayed=0, source="verified ledger", node_type="fact",
+            fact_group=PERSONAL_COUNT, claim=None):
+        text = claim or f"User has added {count} new {subject} to their collection"
         vector = np.array([similarity, np.sqrt(1 - similarity**2), 0, 0], dtype=np.float32)
         with sqlite3.connect(db) as conn:
             conn.execute(
@@ -47,7 +49,7 @@ def graph(tmp_path, monkeypatch):
                 (nid, text, node_type, domain, tags, decayed, date, source, access, "2024-12-01"),
             )
             conn.execute("INSERT INTO embeddings VALUES (?,?,'fixture','2024-12-01')", (nid, vector.tobytes()))
-        return text, date, source
+        return text, date, source, fact_group
 
     def enable_vec():
         pytest.importorskip("sqlite_vec")
@@ -61,7 +63,7 @@ def graph(tmp_path, monkeypatch):
 
 
 def lookup(db, rows, query=QUERY, **kwargs):
-    verified = {nid: retrieval.CurrentRecallEvidence(*value) for nid, value in rows.items()}
+    verified = {nid: retrieval.CurrentRecallEvidence(*value[:3], fact_group=value[3]) for nid, value in rows.items()}
     return retrieval.retrieve_recursive_bfs(db, query, trusted_evidence=verified, **kwargs)
 
 
@@ -184,3 +186,51 @@ def test_legacy_database_without_source_cannot_verify_current_evidence(graph):
     with sqlite3.connect(db) as conn:
         conn.execute("ALTER TABLE thought_nodes DROP COLUMN source_file")
     assert lookup(db, rows, top_k=1)[0].node_id == "old"
+
+
+@pytest.mark.parametrize("vec", [True, False])
+@pytest.mark.parametrize(
+    "unrelated_group,claim",
+    [
+        ("shop-postcard-inventory", "A shop is selling 100 postcards"),
+        ("postcard-mailing-plan", "User plans to send 100 postcards next year"),
+        ("Personal-Postcard-Count", "User's shop sells 100 postcards"),
+        ("personal-postcard-count ", "User's shop sells 100 postcards"),
+        (None, "User's shop sells 100 postcards"),
+        (" ", "User's shop sells 100 postcards"),
+    ],
+)
+def test_newer_neighbor_must_share_the_verified_winners_exact_group(graph, vec, unrelated_group, claim):
+    db, add, enable_vec, paths = graph
+    rows = {
+        "old": add("old", 17, OLD, access=40),
+        "new": add("new", 25, NEW, .995),
+        "other": add("other", 100, "2024-12-22T00:00:00Z", .998, fact_group=unrelated_group, claim=claim),
+    }
+    if vec:
+        enable_vec()
+    assert lookup(db, rows, top_k=1)[0].node_id == "new"
+    assert paths == [vec]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+def test_invalid_sqlite_vector_type_for_nonseed_leaves_ordinary_recall_intact(graph, vec):
+    db, add, enable_vec, paths = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, NEW, .995)}
+    if vec:
+        enable_vec()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE embeddings SET vector = ? WHERE node_id='new'", ("0" * 16,))
+    assert retrieval.retrieve_recursive_bfs(db, QUERY, top_k=1, n_seeds=1)[0].node_id == "old"
+    assert lookup(db, rows, top_k=1, n_seeds=1)[0].node_id == "old"
+    assert paths == [vec, vec]
+
+
+@pytest.mark.parametrize("group,winner", [("é" * 64, "new"), ("é" * 65, "old"), ("", "old"), (None, "old")])
+def test_fact_group_validation_is_bounded_by_utf8_bytes(graph, group, winner):
+    db, add, _, _ = graph
+    rows = {
+        "old": add("old", 17, OLD, fact_group=group),
+        "new": add("new", 25, NEW, .995, fact_group=group),
+    }
+    assert lookup(db, rows, top_k=1)[0].node_id == winner

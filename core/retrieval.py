@@ -145,7 +145,7 @@ def _load_node_details(db_path: str, node_ids: List[str], domain_filter: Optiona
         }
         if with_evidence:
             referent_time, source_file, vector = extra_columns
-            nodes[node_id]["evidence"] = CurrentRecallEvidence(content, referent_time, source_file)
+            nodes[node_id]["source_snapshot"] = (content, referent_time, source_file)
             nodes[node_id]["vector"] = vector
     
     conn.close()
@@ -384,9 +384,12 @@ def retrieve_recursive_bfs(db_path: str, query: str, top_k: int = 10, n_seeds: i
         trusted_evidence: Independently verified source snapshots by node ID
             (maximum 32). For explicit current/latest questions only, a newer
             UTC event day may lead within 0.01 true cosine of the ordinary
-            winner. Both records must match the requested topic and their
-            stored snapshots. Do not build this mapping from unverified graph
-            rows or model output.
+            winner. Both records must match the requested topic, their stored
+            snapshots and the same explicit owner-assigned fact group (a
+            nonblank exact string of at most 128 UTF-8 bytes). The group
+            identifies the same subject, property, scope and units; Cashew
+            neither infers nor persists it. Do not build this mapping from
+            unverified graph rows or model output.
 
     Returns:
         List of RetrievalResult objects ranked by cosine similarity

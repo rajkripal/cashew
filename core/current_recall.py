@@ -1,7 +1,7 @@
 """Read-only date preference for explicit queries with verified source snapshots."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Mapping, Optional
 
@@ -15,6 +15,7 @@ class CurrentRecallEvidence:
     content: str
     referent_time: str
     source_file: Optional[str]
+    fact_group: str = field(kw_only=True)
 
 
 MAX_EVIDENCE = 32
@@ -58,24 +59,39 @@ def _event_day(value: str, now: datetime) -> Optional[date]:
     return None
 
 
+def _valid_fact_group(value: str) -> bool:
+    if not isinstance(value, str) or not 1 <= len(value) <= 128 or not value.strip():
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 128
+    except UnicodeEncodeError:
+        return False
+
+
 def prefer_current(
     topic: set[str], trusted: Mapping[str, CurrentRecallEvidence], nodes: dict,
     leader_id: str, leader_content: str, leader_score: float,
     query_vec: np.ndarray, query_norm: float,
 ) -> Optional[tuple[str, float]]:
+    leader = trusted[leader_id]
+    if not isinstance(leader, CurrentRecallEvidence) or not _valid_fact_group(leader.fact_group):
+        return None
     now = datetime.now(timezone.utc)
     eligible = {}
     for nid, node in nodes.items():
-        evidence = node["evidence"]
+        evidence = trusted[nid]
         if (
-            trusted[nid] != evidence or node["node_type"] not in {"fact", "core_memory"}
+            not isinstance(evidence, CurrentRecallEvidence) or evidence.fact_group != leader.fact_group
+            or not isinstance(evidence.content, str)
+            or (evidence.content, evidence.referent_time, evidence.source_file) != node["source_snapshot"]
+            or node["node_type"] not in {"fact", "core_memory"}
             or evidence.source_file == "sleep_protocol"
             or not topic <= _normalize_topic(_words(evidence.content))
         ):
             continue
         day = _event_day(evidence.referent_time, now)
         vector = node["vector"]
-        if day is None or vector is None or len(vector) != query_vec.nbytes:
+        if day is None or not isinstance(vector, bytes) or len(vector) != query_vec.nbytes:
             continue
         arr = np.frombuffer(vector, dtype=np.float32)
         norm = np.linalg.norm(arr)
