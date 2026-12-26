@@ -103,7 +103,10 @@ def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
 
 
 def connect_readonly(db_path: str) -> sqlite3.Connection:
-    """Open an existing graph without initializing or creating anything."""
+    """Open an existing graph without logical writes or schema initialization.
+
+    Live WAL readers still participate in SQLite's normal sidecar bookkeeping.
+    """
     return sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
 
 

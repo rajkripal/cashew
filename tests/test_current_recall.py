@@ -1,5 +1,7 @@
 """Current-value recall only reorders explicitly verified source evidence."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from contextvars import Context
 from pathlib import Path
 import sqlite3
 from threading import Event
@@ -7,7 +9,7 @@ from threading import Event
 import numpy as np
 import pytest
 
-from core import embedding_service, embeddings, metrics, retrieval
+from core import daemon, embedding_service, embeddings, metrics, retrieval
 
 
 QUERY = "What is the current postcard count?"
@@ -499,3 +501,100 @@ def test_probe_abstains_without_loading_a_cold_local_model(graph, tmp_path, monk
     assert local._model is None
     assert not cache_path.exists()
     assert Path(db).read_bytes() == untouched
+
+
+@pytest.mark.parametrize("use_xdg", [False, True])
+def test_probe_with_no_daemon_does_not_create_default_socket_parent(graph, tmp_path, monkeypatch, use_xdg):
+    db, add, _, _ = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 25, NEW, .995)}
+    _use_real_embedding_service(monkeypatch)
+    home, runtime = tmp_path / "home", tmp_path / "runtime"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CASHEW_SOCKET", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    if use_xdg:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("CASHEW_EMBD_CACHE", str(tmp_path / "cache.db"))
+    monkeypatch.setattr(embedding_service, "_default_service", None)
+    assert lookup(db, rows, top_k=1, probe_only=True) == []
+    socket_home = runtime if use_xdg else home / ".cashew"
+    assert not socket_home.exists()
+    assert daemon.default_socket_path() == str(socket_home / "daemon.sock")
+    assert socket_home.is_dir()
+
+
+def test_probe_daemon_req_does_not_warm_a_remote_cold_model(monkeypatch):
+    import sentence_transformers
+
+    loads = []
+
+    class Model(_FixtureBackend):
+        def __init__(self, name):
+            loads.append(name)
+
+        def get_embedding_dimension(self):
+            return self.dim
+
+        def encode(self, texts, **kwargs):
+            return super().encode(texts)
+
+    service = embedding_service.DaemonBackend(socket_path="synthetic", dim=4)
+    backend = embedding_service.LocalBackend("thenlper/gte-large")
+    backend._dim = 4
+    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", Model)
+    monkeypatch.setattr(daemon, "_backend", backend)
+    # Unix socket servers execute with their own context, not the caller's.
+    monkeypatch.setattr(daemon, "client_request", lambda req, **_kwargs: Context().run(daemon._handle, req))
+    with embedding_service.transient_query_embeddings():
+        assert service.encode([QUERY]).shape == (0, 4)
+    assert loads == []
+    assert service.encode([QUERY]).shape == (1, 4)
+    assert loads == ["thenlper/gte-large"]
+    with embedding_service.transient_query_embeddings():
+        assert service.encode([QUERY]).shape == (1, 4)
+    assert loads == ["thenlper/gte-large"]
+
+
+def test_legacy_daemon_probe_never_falls_back_to_warming_remote(monkeypatch):
+    calls = []
+
+    def legacy_request(req, **kwargs):
+        calls.append(req["op"])
+        assert req["op"] != "embed_batch"
+        return {"ok": False, "error": "unknown op"}
+
+    monkeypatch.setattr(daemon, "client_request", legacy_request)
+    with embedding_service.transient_query_embeddings():
+        assert embedding_service.DaemonBackend(socket_path="synthetic", dim=4).encode([QUERY]).shape == (0, 4)
+    assert calls == ["probe_embed_batch"]
+
+
+@pytest.mark.parametrize("vec", [True, False])
+def test_probe_reads_committed_wal_without_logical_writes(graph, vec, monkeypatch):
+    db, add, enable_vec, _ = graph
+    rows = {"old": add("old", 17, OLD), "new": add("new", 23, NEW, .995)}
+    if vec:
+        enable_vec()
+    monkeypatch.setenv("CASHEW_METRICS", "1")
+    for module in (embeddings, retrieval):
+        monkeypatch.setattr(module, "record_metric", metrics.record_metric)
+        monkeypatch.setattr(module, "is_metrics_enabled", metrics.is_metrics_enabled)
+    with closing(sqlite3.connect(db)) as writer:
+        if vec:
+            embeddings._load_vec(writer)
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        main_before = Path(db).read_bytes()
+        updated = rows["new"][0].replace("23", "25")
+        writer.execute("UPDATE thought_nodes SET content=? WHERE id='new'", (updated,))
+        writer.commit()
+        rows["new"] = (updated, *rows["new"][1:])
+        assert Path(db).read_bytes() == main_before
+        logical_before = list(writer.iterdump())
+        result = lookup(db, rows, top_k=1, probe_only=True)[0]
+        assert (result.content, result.current_recall_verified) == (updated, True)
+        assert list(writer.iterdump()) == logical_before
+        # Do not compare or remove -wal/-shm: live readers may use them.
+        assert writer.execute("SELECT name FROM sqlite_master WHERE name='metrics'").fetchall() == []

@@ -193,10 +193,13 @@ class DaemonBackend:
     def encode(self, texts: List[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
-        from .daemon import client_request
+        from .daemon import client_request, default_socket_path
+        probe = embedding_probe_active()
+        # An older daemon must reject probes rather than process them as
+        # ordinary requests that are allowed to load a model.
         resp = client_request(
-            {"op": "embed_batch", "texts": list(texts)},
-            socket_path=self.socket_path,
+            {"op": "probe_embed_batch" if probe else "embed_batch", "texts": list(texts)},
+            socket_path=(self.socket_path or default_socket_path(create_parent=False)) if probe else self.socket_path,
         )
         if resp is None or not resp.get("ok"):
             return np.zeros((0, self.dim), dtype=np.float32)
