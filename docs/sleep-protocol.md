@@ -1,5 +1,25 @@
 # Sleep protocol integration
 
+## Commitment completion records
+
+Sleep closes a commitment only from an explicit `Completed:` record, such as
+`Completed: aaaaaaaaaaa1`, `Completed: fixed aaaaaaaaaaa1`, or
+`Completed: closed commitments (aaaaaaaaaaa1, bbbbbbbbbbb2).` Records can
+name other IDs as references using `. Still tracked: <IDs>` or ` - see <IDs>`
+(an em dash also works). References must be disjoint from the IDs being closed.
+Extra prose, qualifiers, or unlabeled annotations leave commitments open.
+
+For a confirmed legacy note such as `Completed: renewed passport (aaaaaaaaaaa1)`,
+keep the narrative and add `Completed: renewed (aaaaaaaaaaa1)` as a separate
+record. Do not normalize an uncertain or unsuccessful outcome. Verified records
+do not close explicit pins; closure clears automatic permanence and writes a
+`completed_todo` audit entry. Sleep-generated dreams do not count as completion
+evidence, even after core promotion. Sleep core ranking no longer changes a
+commitment's type; it cannot infer the original type of nodes already relabeled
+by an earlier version.
+
+## Entry point
+
 `core.sleep.run_sleep_cycle` is the bounded consolidation entry point. Existing
 callers may continue to use the first six positional arguments; new adapter
 options are keyword-only:

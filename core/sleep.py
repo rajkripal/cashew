@@ -683,11 +683,11 @@ def _merge_cluster(
     ).fetchall()
     if len(rows) < 2:
         return None
+
+    keeper_id, keeper_perm = rows[0][0], rows[0][5]
     # A ranked keeper must not erase a different node's explicit closure evidence.
     if any((r[1] or "").startswith(_COMPLETED_PREFIX) and _closing_ids(r[1]) for r in rows):
         return None
-
-    keeper_id, keeper_perm = rows[0][0], rows[0][5]
     # permanent >= 1 covers both auto-promoted (1) and manually-pinned (2).
     perm = {r[0] for r in rows if r[5] >= 1}
     losers = [r[0] for r in rows[1:]]
@@ -903,82 +903,51 @@ def _run_dedup(
 
 _COMPLETED_PREFIX = "Completed:"
 _NODE_ID = r"[0-9a-f]{12}"
-_NODE_ID_RE = re.compile(rf"(?<![0-9a-f]){_NODE_ID}(?![0-9a-f])")
-_ID_LIST = rf"{_NODE_ID}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_NODE_ID})*"
-# Match a citation, not an ID embedded in an arbitrary narrative. An action
-# phrase may describe the completed work, but must not introduce another clause.
-_COMPLETION_CITATION_RE = re.compile(
-    r"(?:(?i:also)\s+|"
-    r"(?:(?i:i|we)\s+)?"
-    r"(?i:closed|completed|confirmed|deployed|done|finished|fixed|implemented|"
-    r"merged|released|renewed|resolved|shipped|updated|verified)"
-    rf"(?:\s+(?!(?:{_NODE_ID}|(?i:and|but|if|unless|when|whether))\b)[\w/-]+)*\s+)?"
-    rf"(?:\((?P<parenthetical>{_ID_LIST})\)|(?P<plain>{_ID_LIST})(?:\s+\([^()]+\))?)"
-)
-# The leading clause ends at the first sentence end or dash separator.
-_CLAUSE_END_RE = re.compile(r"\.\s|\.$| \u2014 | - ")
-_NOT_DONE_RE = re.compile(
-    r"\b(?:attempted|partial(?:ly)?|still (?:open|pending)|blocked"
-    r"|(?:may|might|could) (?:have|be)|maybe|possibly|probably|tentative(?:ly)?"
-    r"|unconfirmed|unverified"
-    r"|needs? (?:verification|confirmation)|(?:verification|confirmation) pending"
-    r"|(?:not(?: yet)?|\w+n['’]t|unable to)\s+"
-    r"(?:clos(?:e|ed)|do(?:ne)?|complet(?:e|ed)|fix(?:ed)?|resolv(?:e|ed)|"
-    r"verif(?:y|ied)|confirm(?:ed)?))\b"
-    r"|\?",
-    re.IGNORECASE,
+_NODE_ID_RE = re.compile(_NODE_ID)
+_ID_LIST = rf"{_NODE_ID}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+){_NODE_ID})*"
+_COMPLETION_RECORD_RE = re.compile(
+    r"(?:(?i:also)[ \t]+|(?:(?i:i|we)[ \t]+)?"
+    r"(?i:closed|completed|deployed|done|finished|fixed|implemented|merged|"
+    r"released|renewed|resolved|shipped|updated)[ \t]+(?:(?i:commitments?)[ \t]+)?)?"
+    rf"(?P<targets>\({_ID_LIST}\)|{_ID_LIST})"
+    rf"(?:(?:\.[ \t]+(?i:still tracked:)|[ \t]+[-\u2014][ \t]+(?i:see))[ \t]+"
+    rf"(?P<references>{_ID_LIST}))?\.?",
 )
 
 
 def _closing_ids(content: str) -> List[str]:
-    """IDs a Completed: note closes: those in its leading clause only.
-
-    Require a bare ID list or a direct affirmative action with an ID list.
-    Later clauses are context, and a hedge in the leading clause vetoes closure.
-    """
-    body = content.lstrip()[len(_COMPLETED_PREFIX):]
-    m = _CLAUSE_END_RE.search(body)
-    clause = body[: m.start()] if m else body
-    if _NOT_DONE_RE.search(clause):
+    """Parse a complete explicit record, not an affirmative-looking substring."""
+    if not content.startswith(_COMPLETED_PREFIX):
         return []
-    citation = _COMPLETION_CITATION_RE.fullmatch(clause.strip())
-    if citation is None:
+    record = _COMPLETION_RECORD_RE.fullmatch(content[len(_COMPLETED_PREFIX):].strip())
+    if record is None:
         return []
-    ids = citation.group("parenthetical") or citation.group("plain")
-    closing_ids = list(dict.fromkeys(_NODE_ID_RE.findall(ids)))
-    # An inline dash can qualify the cited outcome, rather than introduce
-    # another commitment. A qualifier naming only other IDs is context.
-    if m and not m.group().startswith("."):
-        qualifier = _CLAUSE_END_RE.split(body[m.end():], maxsplit=1)[0]
-        qualifier_ids = set(_NODE_ID_RE.findall(qualifier))
-        if _NOT_DONE_RE.search(qualifier) and (
-            not qualifier_ids or qualifier_ids.intersection(closing_ids)
-        ):
-            return []
+    closing_ids = list(dict.fromkeys(_NODE_ID_RE.findall(record["targets"])))
+    if set(_NODE_ID_RE.findall(record["references"] or "")).intersection(closing_ids):
+        return []
     return closing_ids
 
 
 def _close_completed_todos(
     conn: sqlite3.Connection, *, dry_run: bool = False
 ) -> List[Tuple[str, str]]:
-    """Decay commitment nodes cited by ID in a live ``Completed:`` node's
-    leading clause (see :func:`_closing_ids`).
+    """Decay commitment nodes cited by ID in a live explicit ``Completed:`` record.
 
-    A cited node is decayed only if it exists, is live, is not permanent,
-    has node_type 'commitment', and is not itself a ``Completed:`` node.
+    A cited node must be a live, explicitly unpinned commitment, not a
+    ``Completed:`` note. Closure revokes automatic permanence.
     Returns the (completion_id, decayed_id) pairs. Idempotent: a decayed
     node is never selected again. ``dry_run`` reports without writing.
     """
     completions = conn.execute(
         "SELECT id, content FROM thought_nodes "
-        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%'"
+        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%' "
+        # Core promotion can change the dream's type, but not its source.
+        "AND node_type != 'dream' AND COALESCE(source_file, '') != 'sleep_protocol'"
     ).fetchall()
 
     pairs: List[Tuple[str, str]] = []
     seen: Set[str] = set()
     for cid, content in completions:
-        if not content.lstrip().startswith(_COMPLETED_PREFIX):
-            continue
         for tid in _closing_ids(content):
             if tid == cid or tid in seen:
                 continue
@@ -990,19 +959,24 @@ def _close_completed_todos(
             if row is None:
                 continue
             t_content, t_type, t_decayed, t_permanent = row
-            if t_decayed or (t_permanent or 0) >= 1 or t_type != "commitment":
+            if t_decayed or t_permanent not in (None, 0, 1) or t_type != "commitment":
                 continue
             if (t_content or "").lstrip().startswith(_COMPLETED_PREFIX):
                 continue
+            if not dry_run:
+                changed = conn.execute(
+                    "UPDATE thought_nodes SET decayed=1, permanent=0 "
+                    "WHERE id=? AND content=? AND node_type='commitment' "
+                    "AND COALESCE(decayed, 0)=0 AND COALESCE(permanent, 0) IN (0, 1)",
+                    (tid, t_content),
+                )
+                if changed.rowcount != 1:
+                    continue
+                log_decay_event(conn, tid, "completed_todo", related_nodes={"completion_id": cid})
             seen.add(tid)
             pairs.append((cid, tid))
-
-    for cid, tid in pairs:
-        logger.info("sleep: completed TODO %s -> decayed %s", cid, tid)
-        if dry_run:
-            continue
-        log_decay_event(conn, tid, "completed_todo", related_nodes={"completion_id": cid})
-        conn.execute("UPDATE thought_nodes SET decayed = 1 WHERE id = ?", (tid,))
+            logger.info("sleep: completed TODO %s -> %s %s",
+                        cid, "would decay" if dry_run else "decayed", tid)
 
     if pairs and not dry_run:
         conn.commit()
@@ -1217,13 +1191,17 @@ def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -
     if not metrics:
         return {"promoted": 0, "demoted": 0}
 
-    curr = {
-        r[0] for r in conn.execute(
-            "SELECT id FROM thought_nodes WHERE node_type='core_memory'"
-        ).fetchall()
-    }
+    typed_ids = conn.execute(
+        "SELECT id, node_type FROM thought_nodes WHERE node_type IN ('core_memory', 'commitment')"
+    ).fetchall()
+    curr = {nid for nid, node_type in typed_ids if node_type == "core_memory"}
+    commitments = {nid for nid, node_type in typed_ids if node_type == "commitment"}
 
-    ranked = sorted(metrics.items(), key=lambda x: x[1]["fitness"], reverse=True)
+    # Relabeling an open commitment would remove its completion identity.
+    ranked = sorted(
+        (item for item in metrics.items() if item[0] not in commitments),
+        key=lambda x: x[1]["fitness"], reverse=True,
+    )
     target = int(math.sqrt(len(metrics)))
     should_be = {nid for nid, _ in ranked[:target]}
     promoted = should_be - curr
