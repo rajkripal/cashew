@@ -685,9 +685,6 @@ def _merge_cluster(
         return None
 
     keeper_id, keeper_perm = rows[0][0], rows[0][5]
-    # A ranked keeper must not erase a different node's explicit closure evidence.
-    if any((r[1] or "").startswith(_COMPLETED_PREFIX) and _closing_ids(r[1]) for r in rows):
-        return None
     # permanent >= 1 covers both auto-promoted (1) and manually-pinned (2).
     perm = {r[0] for r in rows if r[5] >= 1}
     losers = [r[0] for r in rows[1:]]
@@ -845,6 +842,16 @@ def _run_dedup(
         n1, n2 = ids[int(i)], ids[int(j)]
         adj[n1].add(n2)
         adj[n2].add(n1)
+
+    # Do not let a higher-ranked neighbor absorb a valid completion record.
+    # Removing only the record keeps ordinary duplicate candidates eligible.
+    for nid, content in conn.execute(
+        "SELECT id, content FROM thought_nodes "
+        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%'"
+    ):
+        if nid in adj and _closing_ids(content):
+            for neighbor in adj.pop(nid):
+                adj[neighbor].discard(nid)
 
     # Bron-Kerbosch maximal clique enumeration
     # Connected-components clustering is deliberately avoided here —

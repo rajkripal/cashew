@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -14,8 +15,8 @@ from core.sleep import (
     _close_completed_todos,
     _evaluate_permanence,
     _generate_dream,
-    _merge_cluster,
     _promote_core_memories,
+    _run_dedup,
     close_completed_todos,
 )
 
@@ -314,7 +315,9 @@ def test_dedup_does_not_erase_lower_ranked_confirmed_completion(db):
     _add(db, DONE_2, f"Completed: fixed {TODO_A}", "fact")
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE thought_nodes SET access_count=20 WHERE id=?", (DONE_1,))
-        _merge_cluster(conn, [DONE_1, DONE_2])
+        conn.commit()
+        stats = _run_dedup(conn, [DONE_1, DONE_2], np.array([[0, 1]]))
+    assert stats["components"] == 0
 
     assert close_completed_todos(db) == [(DONE_2, TODO_A)]
     assert _decayed(db) == {TODO_A}
