@@ -131,6 +131,13 @@ retriever = ContextRetriever("path/to/graph.db", embeddings)
 context = retriever.generate_context(hints=["work", "projects"])
 ```
 
+For session context, pass `track_access=False` to `start_session()` or
+`integration.session.generate_session_context()` from automated jobs. The call
+returns context without updating `access_count` or `last_accessed`. Use
+`track_access=True` for interactive calls that must count even if
+`CASHEW_NO_TOUCH` is set in the same process. Omitting the argument retains
+the legacy behavior: any non-empty `CASHEW_NO_TOUCH` disables tracking.
+
 ## Architecture
 
 - **Single SQLite file.** No external servers, no separate indexes. Your entire brain is one portable file.

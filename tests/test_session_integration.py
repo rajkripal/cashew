@@ -2,9 +2,14 @@
 """Tests for integration/session.py"""
 
 import os
+import sqlite3
+from contextlib import closing
+
 import pytest
 from unittest.mock import patch, MagicMock
 
+from core.db import ensure_schema
+from core.retrieval import RetrievalResult
 from integration.session import (
     generate_session_context,
     extract_from_conversation,
@@ -36,6 +41,43 @@ class TestGenerateSessionContext:
     def test_with_exclude_tags(self, temp_db_with_data):
         result = generate_session_context(temp_db_with_data, exclude_tags=["vault:private"])
         assert isinstance(result, str)
+
+    @pytest.mark.parametrize("legacy_no_touch", [None, "1"])
+    def test_access_tracking_is_call_scoped(self, tmp_path, monkeypatch, legacy_no_touch):
+        if legacy_no_touch is None:
+            monkeypatch.delenv("CASHEW_NO_TOUCH", raising=False)
+        else:
+            monkeypatch.setenv("CASHEW_NO_TOUCH", legacy_no_touch)
+
+        automated_db = str(tmp_path / "automated.db")
+        interactive_db = str(tmp_path / "interactive.db")
+        for path in (automated_db, interactive_db):
+            ensure_schema(path)
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO thought_nodes (id, content, node_type) VALUES (?, ?, ?)",
+                    ("a", "Sample fact", "fact"),
+                )
+
+        result = RetrievalResult(
+            node_id="a", content="Sample fact", node_type="fact",
+            domain="unknown", score=1.0, path=["a"],
+        )
+        monkeypatch.setattr("core.session.retrieve_recursive_bfs", lambda *a, **kw: [result])
+
+        automated = generate_session_context(automated_db, ["sample"], track_access=False)
+        interactive = generate_session_context(
+            interactive_db, ["sample"], track_access=None if legacy_no_touch is None else True,
+        )
+        for context in (automated, interactive):
+            assert "=== RELEVANT CONTEXT ===\n1. [FACT] Sample fact" in context
+        assert os.environ.get("CASHEW_NO_TOUCH") == legacy_no_touch
+        with closing(sqlite3.connect(automated_db)) as conn:
+            assert conn.execute("SELECT access_count, last_accessed FROM thought_nodes").fetchone() == (0, None)
+        with closing(sqlite3.connect(interactive_db)) as conn:
+            count, timestamp = conn.execute("SELECT access_count, last_accessed FROM thought_nodes").fetchone()
+            assert count == 1
+            assert timestamp is not None
 
 
 class TestExtractFromConversation:

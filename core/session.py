@@ -414,14 +414,13 @@ def _format_context_string(results: List[RetrievalResult]) -> str:
     
     return "\n".join(lines)
 
-def _update_access_tracking(db_path: str, node_ids: List[str]):
-    """Update last_accessed and access_count for retrieved nodes.
-
-    Skipped when CASHEW_NO_TOUCH is set, for automated callers (cron jobs)
-    whose queries would otherwise inflate access counts and, through the
-    access threshold, make nodes permanent.
-    """
-    if not node_ids or os.environ.get("CASHEW_NO_TOUCH"):
+def _update_access_tracking(
+    db_path: str, node_ids: List[str], *, track_access: Optional[bool] = None,
+) -> None:
+    """Update last_accessed and access_count for retrieved nodes."""
+    if track_access is None:
+        track_access = not os.environ.get("CASHEW_NO_TOUCH")
+    if not node_ids or not track_access:
         return
     
     conn = _get_connection(db_path)
@@ -440,7 +439,16 @@ def _update_access_tracking(db_path: str, node_ids: List[str]):
     conn.commit()
     conn.close()
 
-def start_session(db_path: str, session_id: str, hints: Optional[List[str]] = None, domain: Optional[str] = None, tags: Optional[List[str]] = None, exclude_tags: Optional[List[str]] = None) -> SessionContext:
+def start_session(
+    db_path: str,
+    session_id: str,
+    hints: Optional[List[str]] = None,
+    domain: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    exclude_tags: Optional[List[str]] = None,
+    *,
+    track_access: Optional[bool] = None,
+) -> SessionContext:
     """
     Start a session and inject relevant context with three layers:
     Layer 1 - Tree Overview (always)
@@ -452,6 +460,9 @@ def start_session(db_path: str, session_id: str, hints: Optional[List[str]] = No
         session_id: Unique session identifier
         hints: Optional topics/keywords for this session
         domain: Optional domain filter for context retrieval
+        track_access: Set False to skip access tracking for this call or True
+            to enable it. None preserves the legacy default: track access
+            unless CASHEW_NO_TOUCH is non-empty.
         
     Returns:
         SessionContext with three-layer context string, node IDs, and token estimate
@@ -504,8 +515,7 @@ def start_session(db_path: str, session_id: str, hints: Optional[List[str]] = No
             nodes_used = [r.node_id for r in filtered_results]
             hint_tokens = current_tokens
             
-            # Update access tracking
-            _update_access_tracking(db_path, nodes_used)
+            _update_access_tracking(db_path, nodes_used, track_access=track_access)
     
     # Build three-layer context string
     context_parts = []
