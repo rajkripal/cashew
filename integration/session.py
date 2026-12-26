@@ -16,13 +16,22 @@ from core.config import config, get_user_domain, get_ai_domain
 from core.metrics import record_metric, is_metrics_enabled
 
 
-def generate_session_context(db_path: str, hints: Optional[List[str]] = None, tags: Optional[List[str]] = None, exclude_tags: Optional[List[str]] = None) -> str:
+def generate_session_context(
+    db_path: str,
+    hints: Optional[List[str]] = None,
+    tags: Optional[List[str]] = None,
+    exclude_tags: Optional[List[str]] = None,
+    *,
+    track_access: Optional[bool] = None,
+) -> str:
     """
     Generate three-layer session context from the thought graph
     
     Args:
         db_path: Path to the SQLite database
         hints: Optional list of topic hints for context retrieval
+        track_access: Set False to skip access tracking for this call or True
+            to enable it. None preserves the CASHEW_NO_TOUCH default.
         
     Returns:
         Formatted three-layer context string ready for injection
@@ -38,7 +47,10 @@ def generate_session_context(db_path: str, hints: Optional[List[str]] = None, ta
         session_id = "openclaw_context_generation"
         
         # Get three-layer session context
-        context = start_session(db_path, session_id, hints, tags=tags, exclude_tags=exclude_tags)
+        context = start_session(
+            db_path, session_id, hints, tags=tags, exclude_tags=exclude_tags,
+            track_access=track_access,
+        )
         
         if not context.context_str:
             return ""

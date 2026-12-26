@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Session context callers can set `track_access` per call so automated lookups
+  do not affect access tracking for other databases in the same process.
+
 ## [1.2.1] - 2026-06-29
 
 ### Fixed
