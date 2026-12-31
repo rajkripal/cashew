@@ -3,6 +3,9 @@
 Export any cashew DB to dashboard-compatible JSON.
 Usage: python3 scripts/export_dashboard.py <db_path> <output_json_path>
 
+Nodes tagged vault:private, and their edges, are left out unless
+--include-private is passed.
+
 Also generates a dashboard HTML page if --html <name> is provided.
 """
 
@@ -11,6 +14,7 @@ import sys
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Sequence
 
 import random
 
@@ -23,16 +27,20 @@ from core import db as cdb
 
 DASHBOARD_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "dashboard")
 
-def export(db_path: str, output_path: str, title: str = "cashew"):
+PRIVATE_TAGS = ("vault:private",)
+
+def export(db_path: str, output_path: str, title: str = "cashew",
+           exclude_tags: Sequence[str] = PRIVATE_TAGS):
     conn = cdb.connect(db_path)
     c = conn.cursor()
 
-    # Export nodes
+    # Export nodes. Same tag matching as core.retrieval's exclude_tags.
+    exclude_sql = "".join(" AND (tags IS NULL OR tags NOT LIKE ?)" for _ in exclude_tags)
     c.execute(f"""
         SELECT id, content, node_type, source_file, timestamp, mood_state, domain, tags
         FROM {cdb.NODES_TABLE}
-        WHERE decayed = 0 OR decayed IS NULL
-    """)
+        WHERE (decayed = 0 OR decayed IS NULL){exclude_sql}
+    """, [f"%{tag}%" for tag in exclude_tags])
     nodes = []
     # Map DB domains to dashboard display names
     DOMAIN_MAP = {
@@ -153,7 +161,7 @@ def create_dashboard_html(data_filename: str, title: str):
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python3 scripts/export_dashboard.py <db_path> <output_json> [--html <title>]")
+        print("Usage: python3 scripts/export_dashboard.py <db_path> <output_json> [--html <title>] [--include-private]")
         sys.exit(1)
     
     db_path = sys.argv[1]
@@ -165,7 +173,8 @@ if __name__ == "__main__":
         if idx + 1 < len(sys.argv):
             title = sys.argv[idx + 1]
     
-    export(db_path, output_path, title)
+    exclude_tags = () if "--include-private" in sys.argv else PRIVATE_TAGS
+    export(db_path, output_path, title, exclude_tags)
     
     # Auto-generate dashboard HTML if output is in dashboard/data/
     if "dashboard/data/" in output_path:
